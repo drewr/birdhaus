@@ -59,8 +59,6 @@ export const initNotifyTracking = () => {
 
 let elements;
 let stripe;
-let clientSecret;
-let addressElement;
 
 // Stripe's iframes can't see our CSS, so hand them the kit's tokens
 // (kit/tokens.css). Nor can they load our self-hosted Inter, so Stripe fetches
@@ -83,9 +81,9 @@ const stripeFonts = [{ cssSrc: "https://fonts.googleapis.com/css2?family=Inter:w
 
 // The pay page: wallet buttons (Express Checkout) above the card form. The
 // server set the amount (houses plus any delivery fee) from the cart; the
-// page's data attributes only label the wallet sheet. A delivery address comes
-// from the wallet or the Address Element and is checked and saved on the
-// PaymentIntent by the server (/api/delivery/verify) before payment.
+// page's data attributes only label the wallet sheet. For delivery the wallet
+// or the Address Element supplies the address, which Stripe attaches to the
+// payment as its shipping details when it's confirmed.
 async function initializeCheckout() {
   const form = document.getElementById("payment-form");
   const message = document.getElementById("payment-message");
@@ -108,20 +106,17 @@ async function initializeCheckout() {
     stripe = await loadStripe(result.publishableKey);
     if (!stripe) throw new Error("Stripe could not be loaded. Please try again.");
 
-    clientSecret = result.clientSecret;
-    const appearance = stripeAppearance();
-    elements = stripe.elements({ clientSecret, appearance, fonts: stripeFonts });
+    elements = stripe.elements({ clientSecret: result.clientSecret, appearance: stripeAppearance(), fonts: stripeFonts });
     mountExpressCheckout(section, delivering);
     if (delivering) {
-      // Its own group, so confirming doesn't attach it: the server sets the
-      // shipping address it verified.
-      addressElement = stripe.elements({ appearance, fonts: stripeFonts }).create("address", {
-        mode: "shipping",
-        allowedCountries: ["US"],
-        fields: { phone: "always" },
-        validation: { phone: { required: "always" } }
-      });
-      addressElement.mount("#shipping-address");
+      elements
+        .create("address", {
+          mode: "shipping",
+          allowedCountries: ["US"],
+          fields: { phone: "always" },
+          validation: { phone: { required: "always" } }
+        })
+        .mount("#shipping-address");
     }
     elements.create("payment").mount("#payment-element");
     form.addEventListener("submit", submitPayment);
@@ -136,8 +131,7 @@ export const initCheckout = () => {
 };
 
 // Apple Pay / Google Pay and the like. For delivery the wallet supplies the
-// address, name and phone; while the sheet is open only the ZIP is known, so
-// that's checked first and the full address again on confirm.
+// address, name and phone.
 function mountExpressCheckout(section, delivering) {
   const options = { emailRequired: true };
   if (delivering) {
@@ -148,7 +142,7 @@ function mountExpressCheckout(section, delivering) {
       phoneNumberRequired: true,
       // The intent's amount already includes the fee, so the rate is $0 and the
       // fee is a line item; a priced rate would count it twice.
-      shippingRates: [{ id: "local-delivery", displayName: `Local delivery — ${section.dataset.slotLabel}`, amount: 0 }],
+      shippingRates: [{ id: "local-delivery", displayName: section.dataset.methodLabel, amount: 0 }],
       lineItems: [
         { name: `${quantity} × ${section.dataset.productName}`, amount: Number(section.dataset.subtotalCents) || 0 },
         { name: "Local delivery", amount: Number(section.dataset.feeCents) || 0 }
@@ -156,28 +150,12 @@ function mountExpressCheckout(section, delivering) {
     });
   }
   const express = elements.create("expressCheckout", options);
-  if (delivering) {
-    express.on("shippingaddresschange", async (event) => {
-      let ok = false;
-      try {
-        const response = await fetch("/api/delivery/check-zip", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ postal_code: event.address?.postal_code })
-        });
-        ok = response.ok && (await response.json()).ok === true;
-      } catch {
-        // a failed check rejects the address; the buyer can retry
-      }
-      if (ok) event.resolve({});
-      else event.reject();
-    });
-  }
-  express.on("confirm", (event) => confirmExpress(event, delivering));
+  if (delivering) express.on("shippingaddresschange", (event) => event.resolve({}));
+  express.on("confirm", (event) => confirmExpress(event));
   express.mount("#express-checkout");
 }
 
-async function confirmExpress(event, delivering) {
+async function confirmExpress(event) {
   const message = document.getElementById("payment-message");
   const { error: submitError } = await elements.submit();
   if (submitError) {
@@ -185,36 +163,8 @@ async function confirmExpress(event, delivering) {
     message.textContent = submitError.message;
     return;
   }
-  if (delivering) {
-    const problem = await verifyAddress({
-      name: event.shippingAddress?.name || event.billingDetails?.name,
-      phone: event.billingDetails?.phone,
-      address: event.shippingAddress?.address
-    });
-    if (problem) {
-      event.paymentFailed({ reason: "invalid_shipping_address", message: problem });
-      message.textContent = problem;
-      return;
-    }
-  }
   const error = await confirm({ receipt_email: event.billingDetails?.email || document.getElementById("email").value || undefined });
   if (error) message.textContent = error.message;
-}
-
-// "" when the server accepted the address (and saved it on the PaymentIntent),
-// otherwise the message to show.
-async function verifyAddress(details) {
-  try {
-    const response = await fetch("/api/delivery/verify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clientSecret, ...details })
-    });
-    if (response.ok) return "";
-    return (await response.json().catch(() => ({}))).error || "We couldn't check that address. Please try again.";
-  } catch {
-    return "We couldn't check that address. Please try again.";
-  }
 }
 
 async function confirm(params) {
@@ -225,8 +175,8 @@ async function confirm(params) {
   return error;
 }
 
-// The card form. For delivery, the Address Element's address is checked by the
-// server first.
+// The card form. elements.submit() validates every mounted element, the
+// delivery address included.
 async function submitPayment(event) {
   event.preventDefault();
   const message = document.getElementById("payment-message");
@@ -239,12 +189,6 @@ async function submitPayment(event) {
 
   submitButton.disabled = true;
   message.textContent = "";
-  if (addressElement) {
-    const { complete, value } = await addressElement.getValue();
-    if (!complete) return fail("Please complete the delivery address.");
-    const problem = await verifyAddress({ name: value.name, phone: value.phone, address: value.address });
-    if (problem) return fail(problem);
-  }
   const { error: submitError } = await elements.submit();
   if (submitError) return fail(submitError.message);
 

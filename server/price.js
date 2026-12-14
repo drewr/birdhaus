@@ -9,6 +9,9 @@ const UNIT_PRICES_CENTS = {
 
 export const unitPrice = (product) => UNIT_PRICES_CENTS[product.slug];
 
+// Local Nashville delivery adds this to an order; local pick-up is free.
+export const DELIVERY_FEE_CENTS = 1000;
+
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 // Cents -> "$40.00 USD".

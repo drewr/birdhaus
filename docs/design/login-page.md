@@ -57,8 +57,8 @@ That replaces the old rule that guest checkout must always work.
   - `GET /login/code`, `POST /login/code`: enter the code; on success create
     or verify the account and start the session, then go to `next`.
   - `POST /login/resend`.
-- Gate: `/checkout`, `/checkout/delivery`, `/checkout/pay`,
-  `/api/create-payment-intent` and the `/api/delivery/*` checks require a
+- Gate: `/checkout`, `/checkout/delivery`, `/checkout/pay` and
+  `/api/create-payment-intent` require a
   session (pages redirect to `/login?next=…`, APIs return 401). The cart stays
   open. With accounts unconfigured, checkout says sign-in is unavailable.
 - Everything keeps failing safe: without the database or mail, email sign-in

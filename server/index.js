@@ -6,19 +6,17 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentBatch } from "./batch.js";
-import { unitPrice, formatUsd, formatTotal } from "./price.js";
-import { readCart, writeCart, clearCart } from "./cart.js";
+import { unitPrice, formatUsd, formatTotal, DELIVERY_FEE_CENTS } from "./price.js";
+import { readCart, writeCart, clearCart, MAX_COMMENTS } from "./cart.js";
 import { formatOrder } from "./order-format.js";
 import { photoView, products, productName, visibleProduct, visibleTo } from "./products.js";
 import * as auth from "./auth.js";
 import * as emailLogin from "./email-login.js";
 import * as db from "./db.js";
-import * as pickup from "./pickup.js";
-import * as delivery from "./delivery.js";
+import * as orders from "./orders.js";
 import * as copy from "./copy.js";
 import * as inventory from "./inventory.js";
 import * as mail from "./mail.js";
-import { lastGeocodeFailure } from "./geocode.js";
 
 const app = express();
 const port = Number(process.env.PORT || 4242);
@@ -103,38 +101,18 @@ function cartLine(request) {
   return product && cart.qty > 0 ? { product, qty: cart.qty } : { product: null, qty: 0 };
 }
 
-// The cart's delivery choice if it can still be booked: { method, slot, label,
-// feeCents }. Null when unset, stale, delivery switched off, or the database is
-// down: checkout then can't proceed, the rest of the store can.
-async function cartChoice(request) {
-  const { slot, method } = readCart(request);
-  if (slot === null || !db.isConfigured()) return null;
-  try {
-    if (method === "delivery") {
-      const s = await delivery.settings();
-      const found = delivery.offered(s) ? await delivery.bookableSlot(slot) : null;
-      return found && { method, slot: found, label: delivery.slotLabel(found), feeCents: s.feeCents };
-    }
-    const found = await pickup.bookableSlot(slot);
-    return found && { method, slot: found, label: pickup.slotLabel(found), feeCents: 0 };
-  } catch (error) {
-    console.error("Could not load the delivery choice:", error.message);
-    return null;
-  }
+// The cart's fulfillment choice: { method, feeCents, comments }, or null until
+// the buyer has chosen at /checkout. The fee is the server's, never the cookie's.
+function cartChoice(request) {
+  const { method, comments } = readCart(request);
+  if (!method) return null;
+  return { method, feeCents: method === "delivery" ? DELIVERY_FEE_CENTS : 0, comments };
 }
 
-// The delivery options line on the product and cart pages.
-async function fulfillmentNote() {
-  try {
-    const s = db.isConfigured() ? await delivery.settings() : null;
-    if (s && delivery.offered(s)) {
-      return `Local pick-up, or local delivery within ${s.radiusMiles} miles for ${formatUsd(s.feeCents)}. Shipping coming soon. Taxes not included.`;
-    }
-  } catch (error) {
-    console.error("Could not load delivery settings:", error.message);
-  }
-  return "Local pick-up only for now — shipping coming soon. Taxes not included.";
-}
+const METHOD_NAMES = { delivery: "Local Nashville delivery", pickup: "Local Nashville pick-up" };
+
+// The fulfillment line on the product and cart pages.
+const fulfillmentNote = () => "Local Nashville pick-up is free; local delivery within Davidson County for a fee.";
 
 // The inventory decides (server/inventory.js): { open, reason, remaining },
 // remaining null for no limit.
@@ -222,12 +200,7 @@ app.get("/api/health", async (_request, response) => {
   if (Date.now() - lastWebhookFailure < 15 * 60 * 1000) {
     health.webhook = `failing: a Stripe event could not be recorded at ${new Date(lastWebhookFailure).toISOString()}`;
   }
-  // Delivery falls back to ZIP checks while Census is down; report it so the
-  // owner hears about it.
-  health.geocoder = Date.now() - lastGeocodeFailure < 15 * 60 * 1000
-    ? `failing: the Census geocoder could not be reached at ${new Date(lastGeocodeFailure).toISOString()}`
-    : "ok";
-  const ok = health.db !== "not configured" && !health.db.startsWith("failing") && health.migrations === "ok" && health.webhook === "ok" && health.geocoder === "ok";
+  const ok = health.db !== "not configured" && !health.db.startsWith("failing") && health.migrations === "ok" && health.webhook === "ok";
   response.status(ok ? 200 : 503).json(health);
 });
 
@@ -263,10 +236,9 @@ app.post("/api/create-payment-intent", requireAccount, async (request, response)
     return response.status(409).json({ error: `Only ${status.remaining} left. Go back to your cart to lower the quantity.` });
   }
 
-  // Pick-up or local delivery; shipping isn't offered yet. The fee comes from
-  // the settings now, never from the browser.
-  const choice = await cartChoice(request);
-  if (!choice) return response.status(409).json({ error: "Choose a new delivery or pick-up time." });
+  // Pick-up or local delivery. The fee is the server's, never the browser's.
+  const choice = cartChoice(request);
+  if (!choice) return response.status(409).json({ error: "Choose delivery or pick-up first." });
 
   const account = auth.accountOf(request);
   // Unbatched orders are recorded as "unbatched".
@@ -276,11 +248,8 @@ app.post("/api/create-payment-intent", requireAccount, async (request, response)
     fulfillment: choice.method
   };
   if (product.batched) metadata.batch = batch.id;
-  if (choice.method === "delivery") {
-    Object.assign(metadata, { fee_cents: String(choice.feeCents), delivery_slot_id: String(choice.slot.id), delivery_label: choice.label });
-  } else {
-    Object.assign(metadata, { pickup_slot_id: String(choice.slot.id), pickup_label: choice.label });
-  }
+  if (choice.feeCents > 0) metadata.fee_cents = String(choice.feeCents);
+  if (choice.comments) metadata.comments = choice.comments;
   if (account) metadata.account_sub = account.sub;
   try {
     const stripe = new Stripe(secretKey);
@@ -288,7 +257,7 @@ app.post("/api/create-payment-intent", requireAccount, async (request, response)
       amount: quantity * unitPrice(product) + choice.feeCents,
       currency: "usd",
       automatic_payment_methods: { enabled: true },
-      description: `Birdhaus ${product.name} × ${quantity}, ${choice.method === "delivery" ? "local delivery" : "pick-up"}: ${choice.label}`,
+      description: `Birdhaus ${product.name} × ${quantity}, ${METHOD_NAMES[choice.method].toLowerCase()}`,
       metadata
     });
     response.json({ clientSecret: intent.client_secret, publishableKey });
@@ -329,8 +298,7 @@ async function lookupOrder(id, clientSecret) {
     email: intent.receipt_email,
     shipping: intent.shipping && { name: intent.shipping.name, address: intent.shipping.address },
     fulfillment: ["pickup", "delivery"].includes(intent.metadata.fulfillment) ? intent.metadata.fulfillment : "ship",
-    pickupLabel: intent.metadata.pickup_label || "",
-    deliveryLabel: intent.metadata.delivery_label || "",
+    comments: intent.metadata.comments || "",
     error: intent.last_payment_error?.message
   };
 }
@@ -341,72 +309,6 @@ app.get("/api/order/:id", async (request, response) => {
   const order = await lookupOrder(request.params.id, request.query.client_secret);
   if (!order) return response.status(404).json({ error: "Order not found." });
   response.json(order);
-});
-
-// -------------------------------------------------------------- local delivery
-
-// The wallet sheet's check while open: only city, state and ZIP are revealed
-// until the buyer confirms, so this tests the ZIP centroid.
-app.post("/api/delivery/check-zip", requireAccount, async (request, response) => {
-  response.set("Cache-Control", "no-store");
-  try {
-    const s = db.isConfigured() ? await delivery.settings() : null;
-    response.json({ ok: Boolean(s && delivery.offered(s) && delivery.checkZip(s, request.body?.postal_code)) });
-  } catch (error) {
-    console.error("Could not check a delivery ZIP:", error.message);
-    response.json({ ok: false });
-  }
-});
-
-const PAYABLE = ["requires_payment_method", "requires_confirmation", "requires_action"];
-const field = (value, max) => String(value ?? "").trim().slice(0, max);
-
-// The authoritative radius check, just before payment: geocode the full
-// address and, if it's in range, set it on the PaymentIntent from the server so
-// the order records the address that passed. The client secret proves the
-// caller is the buyer, as on /order.
-app.post("/api/delivery/verify", requireAccount, async (request, response) => {
-  response.set("Cache-Control", "no-store");
-  const clientSecret = request.body?.clientSecret;
-  const id = typeof clientSecret === "string" ? clientSecret.split("_secret_")[0] : "";
-  const intent = await intentForSecret(id, clientSecret);
-  if (!intent || intent.metadata.fulfillment !== "delivery" || !PAYABLE.includes(intent.status)) {
-    return response.status(404).json({ error: "Checkout not found. Reload the page." });
-  }
-  const given = request.body?.address ?? {};
-  const address = {
-    line1: field(given.line1, 200),
-    line2: field(given.line2, 200),
-    city: field(given.city, 100),
-    state: field(given.state, 50),
-    postal_code: field(given.postal_code, 10),
-    country: field(given.country, 2).toUpperCase() || "US"
-  };
-  const name = field(request.body?.name, 200);
-  const phone = field(request.body?.phone, 40);
-  if (!address.line1 || !address.city || !address.postal_code || !name) {
-    return response.status(400).json({ error: "Enter the delivery name and full address." });
-  }
-  let s;
-  try {
-    s = await delivery.settings();
-  } catch (error) {
-    console.error("Could not load delivery settings:", error.message);
-    return response.status(503).json({ error: "Delivery is unavailable right now. Please try again shortly." });
-  }
-  if (!delivery.offered(s)) return response.status(409).json({ error: "Local delivery isn't available right now." });
-  const result = await delivery.checkAddress(s, address);
-  if (!result.ok) return response.status(422).json({ error: `That address is outside our ${s.radiusMiles}-mile delivery area.` });
-  try {
-    await new Stripe(process.env.STRIPE_SECRET_KEY).paymentIntents.update(id, {
-      shipping: { name, phone: phone || undefined, address },
-      metadata: { address_check: result.check, verified_zip: address.postal_code.slice(0, 5) }
-    });
-  } catch (error) {
-    console.error("Could not set the delivery address:", error.message);
-    return response.status(500).json({ error: "We could not save the address. Please try again." });
-  }
-  response.json({ ok: true });
 });
 
 // -------------------------------------------------------------- cart mutations
@@ -667,7 +569,7 @@ app.get("/products/:slug", async (request, response) => {
     notifyState: status.open ? "" : (await inventory.hasRequested(product.slug, account)) ? "requested" : "ready",
     notifyEmail: account?.email ?? "",
     loginHref: `/login?next=${encodeURIComponent(`/products/${product.slug}`)}`,
-    fulfillmentNote: await fulfillmentNote()
+    fulfillmentNote: fulfillmentNote()
   };
   response.set("Cache-Control", "no-cache").type("html").send(views.productPage(vm));
 });
@@ -687,7 +589,7 @@ async function cartView(request, product, qty, status, notice) {
     maxQuantity: stepperLimit(status),
     notice: status.reason === "unavailable" ? "We can't check stock right now, so checkout is paused. Try again shortly." : notice,
     checkoutOk: status.open && qty > 0,
-    fulfillmentNote: await fulfillmentNote()
+    fulfillmentNote: fulfillmentNote()
   };
 }
 
@@ -710,37 +612,21 @@ app.get("/cart", async (request, response) => {
   response.set("Cache-Control", "no-cache").type("html").send(views.cartPage(vm));
 });
 
-// Checkout step 1: how to get the house. Shipping is shown but greyed out until
-// USPS pricing is added (docs/design/fulfillment.md); the choices are pick-up
-// and, when an admin has switched it on, local delivery (local-delivery.md).
-async function deliveryPage(request, response, error = "") {
+// Checkout step 1: local Nashville delivery (flat fee) or pick-up (free), and
+// optional comments (docs/design/simple-fulfillment.md). Shipping isn't offered.
+function deliveryPage(request, response, { error = "", method, comments } = {}) {
   const cart = readCart(request);
   const { product, qty } = cartLine(request);
-  let pickupSlots = [];
-  let deliverySlots = [];
-  let settings = null;
-  if (db.isConfigured()) {
-    try {
-      settings = await delivery.settings();
-      [pickupSlots, deliverySlots] = await Promise.all([
-        pickup.upcomingSlots(),
-        delivery.offered(settings) ? delivery.upcomingSlots() : []
-      ]);
-    } catch (failure) {
-      console.error("Could not load delivery choices:", failure.message);
-    }
-  }
-  const chosen = (method, id) => cart.method === method && cart.slot === id;
   const vm = {
     ...chrome(request),
     quantity: qty,
     productName: product.name,
     total: formatTotal(product, qty),
     error,
-    slots: pickupSlots.map((p) => ({ id: p.id, location: p.name, details: p.details, time: pickup.slotTime(p.starts_at, p.ends_at), selected: chosen("pickup", p.id) })),
-    deliveryFee: settings ? formatUsd(settings.feeCents) : "",
-    deliveryRadius: settings ? String(settings.radiusMiles) : "",
-    deliverySlots: deliverySlots.map((d) => ({ id: d.id, time: delivery.slotLabel(d), selected: chosen("delivery", d.id) }))
+    method: method ?? cart.method,
+    fee: formatUsd(DELIVERY_FEE_CENTS),
+    comments: comments ?? cart.comments,
+    maxComments: MAX_COMMENTS
   };
   response.set("Cache-Control", "no-cache").type("html").send(views.deliveryPage(vm));
 }
@@ -750,38 +636,30 @@ app.get("/checkout", requireAccount, async (request, response) => {
   return deliveryPage(request, response);
 });
 
-// The choice posts as "pickup:<slot id>" or "delivery:<slot id>".
+// A browser submits a textarea's line breaks as CRLF; count them as one, as its
+// maxlength does.
+const cleanComments = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim();
+
 app.post("/checkout/delivery", requireAccount, async (request, response) => {
   if (!(await cartFits(cartLine(request)))) return response.redirect(303, "/cart");
-  const cart = readCart(request);
-  const [method, id] = String(request.body?.choice ?? "").split(":");
-  const slotId = Number.parseInt(id, 10);
-  let slot = null;
-  if (Number.isInteger(slotId) && db.isConfigured()) {
-    try {
-      if (method === "delivery") {
-        const s = await delivery.settings();
-        slot = delivery.offered(s) ? await delivery.bookableSlot(slotId) : null;
-      } else if (method === "pickup") {
-        slot = await pickup.bookableSlot(slotId);
-      }
-    } catch (error) {
-      console.error("Could not load the chosen slot:", error.message);
-    }
+  const method = String(request.body?.method ?? "");
+  const comments = cleanComments(request.body?.comments);
+  if (!METHOD_NAMES[method]) return deliveryPage(request, response, { error: "Choose local delivery or local pick-up.", method: "", comments });
+  if (comments.length > MAX_COMMENTS) {
+    return deliveryPage(request, response, { error: `Comments can be at most ${MAX_COMMENTS} characters.`, method, comments });
   }
-  if (!slot) return deliveryPage(request, response, "Choose a pick-up or delivery time from the list.");
-  writeCart(response, { ...cart, method, slot: slot.id });
+  writeCart(response, { ...readCart(request), method, comments });
   response.redirect(303, "/checkout/pay");
 });
 
-// Checkout step 2: pay, with the delivery choice summarized. Delivery adds the
-// address (or the wallet's) and the fee; the data attributes only drive the
-// wallet sheet's display, the server sets the amount.
+// Checkout step 2: pay, with the choice summarized. Delivery adds the address
+// (the wallet's or the Address Element's) and the fee; the data attributes only
+// drive the wallet sheet's display, the server sets the amount.
 app.get("/checkout/pay", requireAccount, async (request, response) => {
   const line = cartLine(request);
   if (!(await cartFits(line))) return response.redirect(303, "/cart");
   const { product, qty } = line;
-  const choice = await cartChoice(request);
+  const choice = cartChoice(request);
   if (!choice) return response.redirect(303, "/checkout");
   const account = auth.accountOf(request);
   const subtotalCents = qty * unitPrice(product);
@@ -792,8 +670,9 @@ app.get("/checkout/pay", requireAccount, async (request, response) => {
     subtotal: formatTotal(product, qty),
     total: formatUsd(subtotalCents + choice.feeCents),
     fulfillment: choice.method,
-    choiceLabel: choice.label,
+    choiceLabel: METHOD_NAMES[choice.method],
     fee: formatUsd(choice.feeCents),
+    comments: choice.comments,
     subtotalCents,
     feeCents: choice.feeCents,
     email: account?.email ?? ""
@@ -807,7 +686,7 @@ app.get("/order", async (request, response) => {
   const base = chrome(request);
   const vm = order
     ? { ...base, ...formatOrder(order) }
-    : { ...base, status: "error", message: "", number: "", date: "", items: "", productName: "", total: "", email: "", shipTo: [], quantity: 1, fulfillment: "ship", pickupLabel: "", deliveryLabel: "" };
+    : { ...base, status: "error", message: "", number: "", date: "", items: "", productName: "", total: "", email: "", shipTo: [], quantity: 1, fulfillment: "ship", comments: "" };
   response.type("html").send(views.confirmationPage(vm));
 });
 
@@ -815,7 +694,7 @@ app.get("/order", async (request, response) => {
 
 // Members of the Rauthy admin group (auth.requireAdmin). Pages hold buyer PII,
 // so they are no-store; forms post back and redirect.
-const orderDate = new Intl.DateTimeFormat("en-US", { timeZone: pickup.ZONE, dateStyle: "medium" });
+const orderDate = new Intl.DateTimeFormat("en-US", { timeZone: orders.ZONE, dateStyle: "medium" });
 
 async function adminData(request, load) {
   if (!db.isConfigured()) return { ...chrome(request), error: "The database is not configured." };
@@ -827,9 +706,20 @@ async function adminData(request, load) {
   }
 }
 
+// Where an order goes: its method, and for delivery the address it was paid
+// for. Orders from the slot era keep their slot label.
+function fulfillmentOf(order) {
+  if (order.fulfillment === "pickup") return `Pick-up${order.pickup_label ? `: ${order.pickup_label}` : ""}`;
+  if (order.fulfillment !== "delivery") return "Ship";
+  const a = order.shipping?.address ?? {};
+  const where = [a.line1, a.line2, [a.city, a.state, a.postal_code].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  const who = [order.shipping?.name, order.shipping?.phone].filter(Boolean).join(", ");
+  return ["Delivery", order.delivery_label, who, where].filter(Boolean).join(" — ");
+}
+
 app.get("/admin", auth.requireAdmin, async (request, response) => {
   const vm = await adminData(request, async () => ({
-    orders: (await pickup.recentOrders()).map((o) => ({
+    orders: (await orders.recentOrders()).map((o) => ({
       number: o.id.slice(-8).toUpperCase(),
       date: orderDate.format(o.created_at),
       email: o.email ?? "",
@@ -837,32 +727,17 @@ app.get("/admin", auth.requireAdmin, async (request, response) => {
       quantity: o.quantity,
       total: formatUsd(o.amount),
       status: o.status,
-      method: o.fulfillment === "pickup" ? `Pick-up: ${o.pickup_label ?? ""}` : o.fulfillment === "delivery" ? `Delivery: ${o.delivery_label ?? ""}` : "Ship"
+      method: fulfillmentOf(o),
+      comments: o.comments ?? ""
     }))
   }));
   response.type("html").send(views.adminOrdersPage({ orders: [], ...vm }));
-});
-
-app.get("/admin/pickup", auth.requireAdmin, async (request, response) => {
-  const vm = await adminData(request, async () => {
-    const [locations, slots, schedule] = await Promise.all([pickup.listLocations(), pickup.listSlots(), pickup.pickupSchedule()]);
-    const now = new Date();
-    return {
-      locations: locations.map((l) => ({ id: l.id, name: l.name, details: l.details, active: l.active })),
-      slots: slots.map((s) => ({ id: s.id, location: s.name, time: pickup.slotTime(s.starts_at, s.ends_at), active: s.active, past: s.ends_at < now })),
-      schedule: schedule.map((o) => ({ slot: o.pickup_label ?? "", email: o.email ?? "", product: productName(o.product), quantity: o.quantity, number: o.id.slice(-8).toUpperCase() }))
-    };
-  });
-  response.type("html").send(views.adminPickupPage({ locations: [], slots: [], schedule: [], ...vm, error: adminNotice(request) || vm.error }));
 });
 
 // Runs an admin write, logging failures; every form redirects back regardless.
 // Why a write was refused. Only these codes travel in the redirect's ?error=,
 // so the page shows fixed text, never anything taken from the URL.
 const ADMIN_ERRORS = {
-  "location-name": "Give the location a name.",
-  "slot-fields": "Choose a location, a date, and start and end times.",
-  "slot-times": "The end time must be after the start time (check AM/PM).",
   "copy-section": "That section doesn't exist.",
   "copy-length": `Page copy can be at most ${copy.MAX_LENGTH} characters.`,
   "inventory-product": "That product isn't tracked.",
@@ -876,7 +751,7 @@ const ADMIN_ERRORS = {
 const adminNotice = (request) => ADMIN_ERRORS[request.query.error] ?? "";
 
 // write() returns an ADMIN_ERRORS code to refuse the change, or nothing.
-async function adminWrite(response, write, back = "/admin/pickup") {
+async function adminWrite(response, write, back) {
   let code = db.isConfigured() ? "" : "no-database";
   if (!code) {
     try {
@@ -889,118 +764,8 @@ async function adminWrite(response, write, back = "/admin/pickup") {
   response.redirect(303, code ? `${back}?error=${code}` : back);
 }
 
-// Slot form fields: a date and HH:MM times in the store's zone, end after start.
-function slotProblem(date, start, end) {
-  if (!DATE.test(date) || !TIME.test(start) || !TIME.test(end)) return "slot-fields";
-  return end > start ? "" : "slot-times";
-}
-
-app.post("/admin/pickup/locations", auth.requireAdmin, (request, response) => {
-  const name = String(request.body?.name ?? "").trim().slice(0, 120);
-  const details = String(request.body?.details ?? "").trim().slice(0, 500);
-  return adminWrite(response, async () => {
-    if (!name) return "location-name";
-    await pickup.createLocation(name, details);
-  });
-});
-
-app.post("/admin/pickup/locations/:id/active", auth.requireAdmin, (request, response) =>
-  adminWrite(response, () => pickup.setLocationActive(Number.parseInt(request.params.id, 10), request.body?.active === "true"))
-);
-
-app.post("/admin/pickup/slots", auth.requireAdmin, (request, response) => {
-  const locationId = Number.parseInt(request.body?.location, 10);
-  const date = String(request.body?.date ?? "");
-  const start = String(request.body?.start ?? "");
-  const end = String(request.body?.end ?? "");
-  return adminWrite(response, async () => {
-    const problem = Number.isInteger(locationId) ? slotProblem(date, start, end) : "slot-fields";
-    if (problem) return problem;
-    await pickup.createSlot(locationId, date, start, end);
-  });
-});
-
-app.post("/admin/pickup/slots/:id/active", auth.requireAdmin, (request, response) =>
-  adminWrite(response, () => pickup.setSlotActive(Number.parseInt(request.params.id, 10), request.body?.active === "true"))
-);
-
-// Local delivery settings, slots and schedule. Saving geocodes a changed base
-// address, so an error re-renders the page with the message instead of
-// redirecting.
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const TIME = /^\d{2}:\d{2}$/;
-
-async function adminDeliveryPage(request, response, notice = "") {
-  const vm = await adminData(request, async () => {
-    const [s, slots, schedule] = await Promise.all([delivery.settings(), delivery.listSlots(), delivery.deliverySchedule()]);
-    const now = new Date();
-    return {
-      enabled: s.enabled,
-      fee: (s.feeCents / 100).toFixed(2),
-      radius: String(s.radiusMiles),
-      baseAddress: s.baseAddress,
-      baseFound: s.base ? `${s.base.lat.toFixed(5)}, ${s.base.lon.toFixed(5)}` : "",
-      slots: slots.map((d) => ({ id: d.id, time: delivery.slotLabel(d), active: d.active, past: d.ends_at < now })),
-      schedule: schedule.map((o) => {
-        const a = o.shipping?.address ?? {};
-        return {
-          slot: o.delivery_label ?? "",
-          number: o.id.slice(-8).toUpperCase(),
-          name: o.shipping?.name ?? "",
-          phone: o.shipping?.phone ?? "",
-          address: [a.line1, a.line2, [a.city, a.state, a.postal_code].filter(Boolean).join(" ")].filter(Boolean).join(", "),
-          product: productName(o.product),
-          quantity: o.quantity,
-          check: o.address_check ?? "none"
-        };
-      })
-    };
-  });
-  const empty = { enabled: false, fee: "0.00", radius: "", baseAddress: "", baseFound: "", slots: [], schedule: [] };
-  response.type("html").send(views.adminDeliveryPage({ ...empty, ...vm, error: notice || vm.error }));
-}
-
-app.get("/admin/delivery", auth.requireAdmin, (request, response) => adminDeliveryPage(request, response, adminNotice(request)));
-
-app.post("/admin/delivery/settings", auth.requireAdmin, async (request, response) => {
-  const fee = Number.parseFloat(request.body?.fee);
-  const radius = Number.parseFloat(request.body?.radius);
-  if (!Number.isFinite(fee) || fee < 0 || fee > 1000 || !Number.isFinite(radius) || radius <= 0 || radius > 500) {
-    return adminDeliveryPage(request, response, "Enter a fee from $0 to $1000 and a radius from 0 to 500 miles.");
-  }
-  let error = "";
-  try {
-    error = await delivery.saveSettings({
-      enabled: request.body?.enabled === "on",
-      feeCents: Math.round(fee * 100),
-      radiusMiles: radius,
-      baseAddress: String(request.body?.baseAddress ?? "").trim().slice(0, 300)
-    });
-  } catch (failure) {
-    console.error("Could not save delivery settings:", failure.message);
-    error = "The database is unavailable. Try again shortly.";
-  }
-  if (error) return adminDeliveryPage(request, response, error);
-  response.redirect(303, "/admin/delivery");
-});
-
-app.post("/admin/delivery/slots", auth.requireAdmin, (request, response) => {
-  const date = String(request.body?.date ?? "");
-  const start = String(request.body?.start ?? "");
-  const end = String(request.body?.end ?? "");
-  return adminWrite(response, async () => {
-    const problem = slotProblem(date, start, end);
-    if (problem) return problem;
-    await delivery.createSlot(date, start, end);
-  }, "/admin/delivery");
-});
-
-app.post("/admin/delivery/slots/:id/active", auth.requireAdmin, (request, response) =>
-  adminWrite(response, () => delivery.setSlotActive(Number.parseInt(request.params.id, 10), request.body?.active === "true"), "/admin/delivery")
-);
-
 // Page copy (docs/design/site-copy.md): one form per section, Markdown or HTML.
-const savedAt = new Intl.DateTimeFormat("en-US", { timeZone: pickup.ZONE, dateStyle: "medium", timeStyle: "short" });
+const savedAt = new Intl.DateTimeFormat("en-US", { timeZone: orders.ZONE, dateStyle: "medium", timeStyle: "short" });
 
 app.get("/admin/site", auth.requireAdmin, async (request, response) => {
   const vm = await adminData(request, async () => ({

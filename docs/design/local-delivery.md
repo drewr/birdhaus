@@ -1,5 +1,7 @@
 # Plan: Local delivery (radius-limited, flat fee, delivery slots) with wallet address pre-fill
 
+> **Superseded** by [`simple-fulfillment.md`](simple-fulfillment.md): there are no delivery slots, radius check or geocoder any more, and the fee is fixed. Kept for the history.
+
 ## Context
 
 The fulfillment change in progress (`docs/design/fulfillment.md`) makes checkout a delivery step with local **pick-up** at admin-defined slots, with shipping greyed out until USPS. The owner now wants a third option, **local delivery**:

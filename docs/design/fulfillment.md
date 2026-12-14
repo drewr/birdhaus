@@ -1,5 +1,7 @@
 # Plan: Delivery choice at checkout (local pick-up now, shipping greyed out) and a store admin portal
 
+> **Superseded** by [`simple-fulfillment.md`](simple-fulfillment.md): there are no pick-up locations or time slots any more. The admin portal and the USPS notes below still stand.
+
 ## Context
 
 Checkout today has a single path: Stripe's Address Element collects a shipping address, and the price excludes shipping. The owner wants buyers to choose a delivery method. In the end that means USPS-priced shipping or free local pick-up at a time slot the store defines. The owner doesn't have a USPS API key yet, so for now:

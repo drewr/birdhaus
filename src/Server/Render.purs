@@ -19,7 +19,7 @@ module Server.Render
 import Prelude
 import Data.Array (null)
 import Html (Attr(..), Html, cls, el, elVoid, empty, raw, render, text, whenH)
-import Server.Admin (adminCopyPage, adminDeliveryPage, adminInventoryPage, adminOrdersPage, adminPickupPage)
+import Server.Admin (adminCopyPage, adminInventoryPage, adminOrdersPage)
 import Server.Layout (Chrome, cartLinkEl, layout, layoutWithHero)
 
 -- "Notify me when available" on a product that isn't selling. notifyState is
@@ -101,20 +101,18 @@ type CartVM =
       )
   }
 
-type Slot = { id :: Int, location :: String, details :: String, time :: String, selected :: Boolean }
-
-type DeliverySlot = { id :: Int, time :: String, selected :: Boolean }
-
+-- method is "delivery", "pickup" or "" before the buyer has chosen; the form
+-- keeps the comments (at most maxComments characters) across a rejected submit.
 type DeliveryVM =
   { | Chrome
       ( quantity :: Int
       , productName :: String
       , total :: String
       , error :: String
-      , slots :: Array Slot
-      , deliveryFee :: String
-      , deliveryRadius :: String
-      , deliverySlots :: Array DeliverySlot
+      , method :: String
+      , fee :: String
+      , comments :: String
+      , maxComments :: Int
       )
   }
 
@@ -128,6 +126,7 @@ type CheckoutVM =
       , fulfillment :: String
       , choiceLabel :: String
       , fee :: String
+      , comments :: String
       , subtotalCents :: Int
       , feeCents :: Int
       , email :: String
@@ -147,8 +146,7 @@ type OrderVM =
       , shipTo :: Array String
       , quantity :: Int
       , fulfillment :: String
-      , pickupLabel :: String
-      , deliveryLabel :: String
+      , comments :: String
       )
   }
 
@@ -526,7 +524,8 @@ stepButton target disabled label symbol =
 
 -- ---------------------------------------------------------------- checkout
 
--- Step 1: delivery. Shipping is listed but disabled until USPS pricing exists.
+-- Step 1: local Nashville delivery (flat fee) or pick-up (free), chosen with a
+-- radio so the buyer must pick one, and optional comments.
 deliveryPage :: DeliveryVM -> String
 deliveryPage vm =
   layout vm $
@@ -534,54 +533,28 @@ deliveryPage vm =
       [ el "h2" [ A "id" "delivery-title" ] [ text "Delivery" ]
       , el "p" [ cls "checkout-total" ] [ text (show vm.quantity <> " × " <> vm.productName <> " · " <> vm.total) ]
       , el "form" [ cls "delivery-form", A "method" "post", A "action" "/checkout/delivery" ]
-          ( [ el "label" [ cls "delivery-option ui-choice" ]
-                [ elVoid "input" [ A "type" "radio", A "name" "method", A "value" "ship", B "disabled" ]
-                , el "span" [] [ el "strong" [] [ text "Shipping" ], text " — coming soon" ]
-                ]
-            , whenH (vm.error /= "") (el "p" [ cls "waitlist-error ui-status ui-status--danger", A "role" "alert" ] [ text vm.error ])
-            , el "p" [ cls "delivery-heading" ] [ el "strong" [] [ text "Local pick-up" ], text " — free. Choose a time:" ]
-            ]
-              <> (if null vm.slots then [ el "p" [ cls "description" ] [ text "No pick-up times are open right now — check back soon." ] ] else map slotOption vm.slots)
-              <> deliveryOptions vm
-              <> (if null vm.slots && null vm.deliverySlots then [] else [ el "button" [ cls "buy-button ui-button ui-button--block", A "type" "submit" ] [ text "Continue to payment" ] ])
-          )
+          [ whenH (vm.error /= "") (el "p" [ cls "waitlist-error ui-status ui-status--danger", A "role" "alert" ] [ text vm.error ])
+          , el "fieldset" [ cls "delivery-options" ]
+              [ el "legend" [] [ text "How would you like to get it?" ]
+              , choice "delivery" [ el "strong" [] [ text "Local Nashville delivery" ], text (" — " <> vm.fee) ]
+              , choice "pickup" [ el "strong" [] [ text "Local Nashville pick-up" ], text " — free" ]
+              ]
+          , el "div" [ cls "ui-field" ]
+              [ el "label" [ A "for" "comments" ] [ text "Comments" ]
+              , el "textarea" [ A "id" "comments", A "name" "comments", A "rows" "4", A "maxlength" (show vm.maxComments), A "aria-describedby" "comments-hint" ] [ text vm.comments ]
+              , el "p" [ cls "ui-field__hint", A "id" "comments-hint" ] [ text ("Optional, up to " <> show vm.maxComments <> " characters.") ]
+              ]
+          , el "button" [ cls "buy-button ui-button ui-button--block", A "type" "submit" ] [ text "Continue to payment" ]
+          ]
       , el "div" [ cls "checkout-actions" ]
           [ el "a" [ cls "text-button ui-button ui-button--link", A "href" "/cart" ] [ text "Back to cart" ] ]
       ]
-
--- Local delivery appears only while an admin has it switched on and slots open.
-deliveryOptions :: DeliveryVM -> Array Html
-deliveryOptions vm
-  | null vm.deliverySlots = []
-  | otherwise =
-      [ el "p" [ cls "delivery-heading" ]
-          [ el "strong" [] [ text "Local delivery" ]
-          , text (" — " <> vm.deliveryFee <> ", within " <> vm.deliveryRadius <> " miles. Choose a time:")
-          ]
+  where
+  choice value label =
+    el "label" [ cls "delivery-option ui-choice" ]
+      [ elVoid "input" ([ A "type" "radio", A "name" "method", A "value" value, B "required" ] <> (if vm.method == value then [ B "checked" ] else []))
+      , el "span" [] label
       ]
-        <> map deliverySlotOption vm.deliverySlots
-
-slotOption :: Slot -> Html
-slotOption slot =
-  el "label" [ cls "delivery-option ui-choice" ]
-    [ choiceInput ("pickup:" <> show slot.id) slot.selected
-    , el "span" []
-        [ el "strong" [] [ text slot.location ]
-        , text (" — " <> slot.time)
-        , whenH (slot.details /= "") (el "span" [ cls "delivery-details" ] [ text slot.details ])
-        ]
-    ]
-
-deliverySlotOption :: DeliverySlot -> Html
-deliverySlotOption slot =
-  el "label" [ cls "delivery-option ui-choice" ]
-    [ choiceInput ("delivery:" <> show slot.id) slot.selected
-    , el "span" [] [ el "strong" [] [ text "Delivery" ], text (" — " <> slot.time) ]
-    ]
-
-choiceInput :: String -> Boolean -> Html
-choiceInput value selected =
-  elVoid "input" ([ A "type" "radio", A "name" "choice", A "value" value, B "required" ] <> (if selected then [ B "checked" ] else []))
 
 -- Step 2: pay. Wallet buttons (Express Checkout) sit above the card form. For
 -- delivery the wallet supplies the address, or the card path's Address Element
@@ -591,16 +564,17 @@ checkoutPage vm =
   layout vm $
     el "section"
       [ A "id" "checkout", cls "checkout", A "aria-labelledby" "checkout-title"
-      , A "data-quantity" (show vm.quantity), A "data-fulfillment" vm.fulfillment, A "data-slot-label" vm.choiceLabel
+      , A "data-quantity" (show vm.quantity), A "data-fulfillment" vm.fulfillment, A "data-method-label" vm.choiceLabel
       , A "data-product-name" vm.productName, A "data-subtotal-cents" (show vm.subtotalCents), A "data-fee-cents" (show vm.feeCents)
       ]
       [ el "h2" [ A "id" "checkout-title" ] [ text "Checkout" ]
       , el "dl" [ cls "order-summary checkout-breakdown" ]
           ( [ el "dt" [] [ text (show vm.quantity <> " × " <> vm.productName) ], el "dd" [] [ text vm.subtotal ] ]
               <> choiceRows
+              <> (if vm.comments == "" then [] else [ el "dt" [] [ text "Comments" ], el "dd" [ cls "comments" ] [ text vm.comments ] ])
               <> [ el "dt" [] [ text "Total" ], el "dd" [] [ text vm.total ] ]
           )
-      , el "p" [ cls "fine-print" ] [ el "a" [ cls "text-link", A "href" "/checkout" ] [ text (if delivering then "Change delivery time" else "Change pick-up time") ] ]
+      , el "p" [ cls "fine-print" ] [ el "a" [ cls "text-link", A "href" "/checkout" ] [ text "Change delivery or pick-up" ] ]
       , el "div" [ A "id" "express-checkout" ] []
       , el "form" [ A "id" "payment-form" ]
           ( [ el "label" [ A "for" "email" ] [ text "Email for receipt" ]
@@ -622,9 +596,9 @@ checkoutPage vm =
   delivering = vm.fulfillment == "delivery"
   choiceRows
     | delivering =
-        [ el "dt" [] [ text "Local delivery" ], el "dd" [] [ text (vm.choiceLabel <> " — " <> vm.fee) ] ]
+        [ el "dt" [] [ text vm.choiceLabel ], el "dd" [] [ text vm.fee ] ]
     | otherwise =
-        [ el "dt" [] [ text "Pick-up" ], el "dd" [] [ text (vm.choiceLabel <> " — free") ] ]
+        [ el "dt" [] [ text vm.choiceLabel ], el "dd" [] [ text "Free" ] ]
 
 -- ---------------------------------------------------------------- confirmation
 
@@ -667,8 +641,8 @@ confirmationBody vm = case vm.status of
 
 succeededLede :: OrderVM -> String
 succeededLede vm
-  | vm.fulfillment == "pickup" = "Your payment went through. Your " <> vm.productName <> " will be ready for pick-up: " <> vm.pickupLabel <> "."
-  | vm.fulfillment == "delivery" = "Your payment went through. We'll deliver your " <> vm.productName <> " " <> vm.deliveryLabel <> "."
+  | vm.fulfillment == "pickup" = "Your payment went through. You chose local Nashville pick-up for your " <> vm.productName <> "."
+  | vm.fulfillment == "delivery" = "Your payment went through. We'll deliver your " <> vm.productName <> " in Nashville."
   | otherwise = "Your payment went through. We'll be in touch about getting your " <> vm.productName <> " to you."
 
 orderSummary :: OrderVM -> Html
@@ -683,13 +657,13 @@ orderSummary vm =
 
 fulfillmentRows :: OrderVM -> Array Html
 fulfillmentRows vm = case vm.fulfillment of
-  "pickup" -> pickupRows vm.pickupLabel
-  "delivery" -> [ el "dt" [] [ text "Delivery" ], el "dd" [] [ text vm.deliveryLabel ] ] <> shipToRows "Deliver to" vm.shipTo
-  _ -> shipToRows "Ship to" vm.shipTo
+  "pickup" -> [ el "dt" [] [ text "Pick-up" ], el "dd" [] [ text "Local Nashville, free" ] ] <> commentRows vm.comments
+  "delivery" -> [ el "dt" [] [ text "Delivery" ], el "dd" [] [ text "Local Nashville" ] ] <> shipToRows "Deliver to" vm.shipTo <> commentRows vm.comments
+  _ -> shipToRows "Ship to" vm.shipTo <> commentRows vm.comments
 
-pickupRows :: String -> Array Html
-pickupRows "" = []
-pickupRows label = [ el "dt" [] [ text "Pick-up" ], el "dd" [] [ text label ] ]
+commentRows :: String -> Array Html
+commentRows "" = []
+commentRows comments = [ el "dt" [] [ text "Comments" ], el "dd" [ cls "comments" ] [ text comments ] ]
 
 shipToRows :: String -> Array String -> Array Html
 shipToRows _ [] = []

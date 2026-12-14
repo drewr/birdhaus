@@ -69,16 +69,6 @@ export function migrateInBackground() {
 // For /api/health: a deploy is finished only once its migrations are applied.
 export const migrationStatus = () => migrations;
 
-// For delivery, address_check says how the radius was verified; a paid address
-// whose ZIP differs from the one /api/delivery/verify passed is a mismatch.
-function addressCheck(intent) {
-  if (intent.metadata.fulfillment !== "delivery") return null;
-  const check = intent.metadata.address_check;
-  if (!check) return "none";
-  const paidZip = String(intent.shipping?.address?.postal_code ?? "").slice(0, 5);
-  return paidZip === intent.metadata.verified_zip ? check : "mismatch";
-}
-
 // Records the order and counts it against the product's inventory in one
 // statement, so a redelivered event (the insert does nothing) never counts
 // twice. Returns { product, before, after } when a tracked count changed.
@@ -87,8 +77,8 @@ export async function recordOrder(intent) {
   const { rows } = await query(
     `with placed as (
        insert into orders (id, batch, quantity, amount, currency, email, shipping, created_at, account_sub, fulfillment,
-         pickup_slot_id, pickup_label, fee_amount, delivery_slot_id, delivery_label, address_check, product)
-       values ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         fee_amount, comments, product)
+       values ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), $9, $10, $11, $12, $13)
        on conflict (id) do nothing
        returning id, product, quantity
      ), counted as (
@@ -111,12 +101,8 @@ export async function recordOrder(intent) {
       intent.created,
       intent.metadata.account_sub || null,
       fulfillment,
-      Number(intent.metadata.pickup_slot_id) || null,
-      intent.metadata.pickup_label || null,
       Number(intent.metadata.fee_cents) || 0,
-      Number(intent.metadata.delivery_slot_id) || null,
-      intent.metadata.delivery_label || null,
-      addressCheck(intent),
+      intent.metadata.comments || null,
       intent.metadata.product || "bluebird-house"
     ]
   );

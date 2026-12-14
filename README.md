@@ -93,7 +93,7 @@ export AWS_PROFILE=<admin-profile>
 
 ## Orders and inventory
 
-The store sells in-stock houses for local pick-up or local delivery, charged at checkout. How many are left is the inventory, which admins set at `/admin/inventory` ([`docs/design/inventory.md`](docs/design/inventory.md)); when it reaches 0, the product page offers "Notify me when available" instead.
+The store sells in-stock houses for local Nashville pick-up (free) or local Nashville delivery ($10 per order, set in `server/price.js`), chosen at checkout ([`docs/design/simple-fulfillment.md`](docs/design/simple-fulfillment.md)). How many are left is the inventory, which admins set at `/admin/inventory` ([`docs/design/inventory.md`](docs/design/inventory.md)); when it reaches 0, the product page offers "Notify me when available" instead.
 
 - **Records:** Stripe's `payment_intent.succeeded` webhook (`POST /api/stripe-webhook`, signature-verified) writes each order to the `orders` table in the `birdhaus` database and counts it against the inventory; `charge.refunded` marks it refunded but doesn't restock. Redelivered events are no-ops. If the database is down the webhook returns 500 and Stripe retries for up to three days.
 - **Stock:** the cart can't hold more than is left, and checkout refuses an order that would exceed it. Simultaneous checkouts can still oversell the last unit; the admin page flags that. If the database is unreachable, tracked products stop selling until it's back.
@@ -110,9 +110,9 @@ Setup and operations are in [`auth/README.md`](auth/README.md); the design and o
 
 ## Stripe
 
-Stripe test mode is enabled by supplying test keys. Before launch, add live keys in the deployment environment and configure Stripe's payment methods in the Dashboard. Checkout is two steps: `/checkout` chooses delivery (local pick-up at an admin-defined slot; shipping is greyed out until USPS pricing is added) and `/checkout/pay` takes payment. It charges $40 USD per house and collects an email; tax is not added yet.
+Stripe test mode is enabled by supplying test keys. Before launch, add live keys in the deployment environment and configure Stripe's payment methods in the Dashboard. Checkout is two steps: `/checkout` chooses local Nashville delivery or pick-up (a required radio) and takes optional comments of up to 500 characters, and `/checkout/pay` takes payment; delivery collects an address there. There is no shipping yet. It charges $40 USD per house and collects an email; tax is not added yet.
 
-Store admins (members of the Rauthy group `birdhaus-admins`) see an Admin link: `/admin` lists recent orders and `/admin/pickup` manages pick-up locations, time slots and the pick-up schedule. To grant access, create the group in Rauthy, add users to it, and add `groups` to the Allowed Scopes of each store client; members then sign out and back in. Orders are recorded from verified webhooks, not the browser return page (see Pre-orders).
+Store admins (members of the Rauthy group `birdhaus-admins`) see an Admin link: `/admin` lists recent orders with how each is fulfilled (the delivery address for deliveries) and the buyer's comments. To grant access, create the group in Rauthy, add users to it, and add `groups` to the Allowed Scopes of each store client; members then sign out and back in. Orders are recorded from verified webhooks, not the browser return page (see Pre-orders).
 
 ## Analytics
 

@@ -45,8 +45,7 @@ These are from `datumctl explain` on 2026-11-01:
 - **`run.hs` applies the proxy before the workload**, so the health check is
   already in place when instances start being replaced.
 
-`/api/health` returns 503 while the database, the webhook or the geocoder is
-failing. If health checks happen to hit the same instance three times in a row
+`/api/health` returns 503 while the database or the webhook is failing. If health checks happen to hit the same instance three times in a row
 during such an outage, that instance is set aside. Because of the 50% cap the
 other instance keeps serving.
 

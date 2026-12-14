@@ -43,7 +43,7 @@ src/styles/
   pages/
     product.css    product grid, media, features, trust strip, info sections
     cart.css       cart screen and cart box
-    checkout.css   delivery options, pay page, Stripe mount spacing
+    checkout.css   delivery choice and comments, pay page, Stripe mount spacing
     confirmation.css
     admin.css
 ```
