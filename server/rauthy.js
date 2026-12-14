@@ -30,6 +30,36 @@ function account(user) {
   };
 }
 
+// Every account, oldest first. Rauthy pages its list above a threshold, but the
+// largest page size covers everyone in one request.
+export async function listUsers() {
+  const users = await call("GET", "/users?page_size=65535");
+  return (users ?? []).map((user) => ({
+    sub: user.id,
+    email: user.email.toLowerCase(),
+    name: [user.given_name, user.family_name].filter(Boolean).join(" "),
+    createdAt: new Date(user.created_at * 1000)
+  }));
+}
+
+// Emails of the enabled accounts in a group, for notices to admins. The list
+// endpoint doesn't carry groups, so each account is read in turn, a few at a
+// time; the store is small and this runs only when a slot is sent.
+export async function listGroupEmails(group) {
+  const users = (await call("GET", "/users?page_size=65535")) ?? [];
+  const emails = [];
+  for (let i = 0; i < users.length; i += 8) {
+    const accounts = await Promise.all(users.slice(i, i + 8).map((user) => findById(user.id)));
+    for (const account of accounts) if (account?.enabled && account.groups.includes(group)) emails.push(account.email);
+  }
+  return emails;
+}
+
+export async function findById(id) {
+  const user = await call("GET", `/users/${encodeURIComponent(id)}`);
+  return user && account(user);
+}
+
 export async function findByEmail(email) {
   const user = await call("GET", `/users/email/${encodeURIComponent(email)}`);
   return user && account(user);

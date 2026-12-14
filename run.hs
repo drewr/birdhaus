@@ -21,6 +21,7 @@
 
 {-# LANGUAGE OverloadedStrings #-}
 
+import Control.Concurrent (threadDelay)
 import qualified Control.Foldl as Fold
 import Control.Monad (filterM)
 import qualified Data.Aeson as A
@@ -36,6 +37,7 @@ import qualified Data.Text.Encoding as T
 import qualified Data.Text.IO as T
 import System.Directory (findExecutable, getTemporaryDirectory)
 import System.FilePath ((</>))
+import qualified System.IO as IO
 import Turtle hiding (FilePath, (</>))
 
 data Opts = Opts
@@ -91,6 +93,8 @@ parser =
 
 main :: IO ()
 main = do
+  -- Compiled (as in CI), stdout to a pipe is block-buffered; keep the log in order.
+  IO.hSetBuffering IO.stdout IO.LineBuffering
   o <- options "Build and deploy the Birdhaus store to Datum Compute" parser
   for_ (session o) (export "DATUM_SESSION")
   export "DATUM_PROJECT" (project o)
@@ -101,6 +105,13 @@ main = do
       dcQuiet args = do
         (code, _, _) <- procStrictWithErr datumctl (args <> ["--project", project o]) empty
         pure (code == ExitSuccess)
+      -- The BackendTrafficPolicy targets the Gateway the HTTPProxy creates.
+      awaitGateway name = go (60 :: Int)
+        where
+          go 0 = die ("Gateway " <> name <> " was not created")
+          go n = do
+            ok <- dcQuiet ["get", "gateway", name]
+            if ok then pure () else threadDelay 1000000 >> go (n - 1)
 
   (ghCode, _) <- procStrict "gh" ["auth", "status", "--hostname", "github.com"] empty
   unless (ghCode == ExitSuccess) $
@@ -156,11 +167,16 @@ main = do
   with (mktempdir tmp "birdhaus") $ \dir -> do
     let workloadFile = dir </> "workload.yaml"
         serviceFile = dir </> "service.yaml"
+        policyFile = dir </> "policy.yaml"
     T.writeFile workloadFile (workloadManifest o haveAuth optionalSecrets ver commit digestRef)
     T.writeFile serviceFile (serviceManifest o)
+    T.writeFile policyFile (policyManifest o)
     printf ("Deploying " % s % " to " % s % " in " % s % "...\n") digestRef (location o) (project o)
-    -- The proxy first, so its health check already covers this rollout.
+    -- The proxy first, so its health check already covers this rollout. The
+    -- policy targets the Gateway the proxy creates, so apply it once that exists.
     dc ["apply", "-f", T.pack serviceFile]
+    awaitGateway (workload o)
+    dc ["apply", "-f", T.pack policyFile]
     dc ["compute", "deploy", "-f", T.pack workloadFile, "--yes"]
 
   (_, canonical) <- procStrict datumctl
@@ -200,9 +216,10 @@ parseVersion t = do
       | otherwise = Nothing
 
 -- The instances share the domain, so eight answers in a row must report the
--- new version before the old ones count as gone. Gives up after ten minutes.
+-- new version before the old ones count as gone. Asks every second; gives up
+-- after ten minutes.
 awaitRollout :: Text -> Text -> IO ()
-awaitRollout host want = go (120 :: Int) (0 :: Int) ""
+awaitRollout host want = go (600 :: Int) (0 :: Int) ""
   where
     go 0 _ seen = die ("Gave up waiting for " <> want <> " on " <> host <> "; /api/health last said: " <> seen)
     go tries streak seen = do
@@ -216,7 +233,7 @@ awaitRollout host want = go (120 :: Int) (0 :: Int) ""
       if done && streak >= 7
         then pure ()
         else do
-          sleep 5
+          sleep 1
           go (tries - 1) (if done then streak + 1 else 0) now
 
 -- A throwaway Docker config so datumctl can push to GHCR with the gh token.
@@ -355,4 +372,29 @@ serviceManifest o =
     , "    - path:"
     , "        type: PathPrefix"
     , "        value: /"
+    -- A parked unikernel restores on the next request; give that, and a slow
+    -- backend call, 10s instead of failing at the edge.
+    , "    timeouts:"
+    , "      request: 1h"
+    , "      backendRequest: 10s"
+    ]
+
+-- The route already carries Datum's own policy (health check and balancing)
+-- and takes only one BackendTrafficPolicy, so this targets the Gateway. Envoy's
+-- connect timeout covers waking a parked instance before it answers.
+policyManifest :: Opts -> Text
+policyManifest o =
+  T.unlines
+    [ "apiVersion: gateway.envoyproxy.io/v1alpha1"
+    , "kind: BackendTrafficPolicy"
+    , "metadata:"
+    , "  name: " <> workload o <> "-timeouts"
+    , "spec:"
+    , "  targetRefs:"
+    , "  - group: gateway.networking.k8s.io"
+    , "    kind: Gateway"
+    , "    name: " <> workload o
+    , "  timeout:"
+    , "    tcp:"
+    , "      connectTimeout: 10s"
     ]

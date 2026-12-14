@@ -42,8 +42,8 @@ Shipping columns (`shipping_amount`, `quoted_zip`) come later with the USPS chan
 
 **`server/auth.js`**
 - Scope becomes `openid email profile groups`.
-- On callback, `admin = Array.isArray(payload.groups) && payload.groups.includes(ADMIN_GROUP)`, where `ADMIN_GROUP` is an env var defaulting to `birdhaus-admins`. The session stores `admin` and `adminUntil = now + 12h`.
-- `accountOf` returns `admin: true` only while `adminUntil` hasn't passed. After that, admin pages bounce through `/api/auth/login?next=/admin` to refresh the claim, which keeps revocation lag at roughly 12 hours instead of the 7-day session.
+- On callback, `admin = Array.isArray(payload.groups) && payload.groups.includes(ADMIN_GROUP)`, where `ADMIN_GROUP` is an env var defaulting to `birdhaus-admins`. The session stores `admin` and the groups.
+- Admin pages check membership again with Rauthy's admin API (`rauthy.findById`, the store's API key), trusting an answer for 5 minutes, and write it back to the session. An admin stays an admin for the 7-day session without signing in again, and removing a member takes effect within 5 minutes. Rauthy is required for admin pages, like the database: if it can't be reached they return 503 rather than trust the session's flag.
 - Export `requireAdmin` middleware:
   - Signed-out users are redirected to sign in.
   - Signed-in users who aren't admins get 404.
@@ -70,6 +70,10 @@ Shipping columns (`shipping_amount`, `quoted_zip`) come later with the USPS chan
   - `POST /admin/pickup/locations`, `POST /admin/pickup/locations/:id/active` (enable/disable), `POST /admin/pickup/slots` (location, date, start and end time in US Central), `POST /admin/pickup/slots/:id/active`. Each is a 303 back to `/admin/pickup`.
 
 **`server/db.js`**: `recordOrder` stores `fulfillment`, `pickup_slot_id` and `pickup_label` from intent metadata, and stays idempotent on the PaymentIntent id. Orders with no `fulfillment` in metadata default to `ship`.
+
+### Calendar invites
+
+Creating a pick-up or delivery slot emails every enabled member of the admin group (`rauthy.listGroupEmails`) an iCalendar `METHOD:REQUEST` invite, which Gmail shows as a Google Calendar invite. The UID is `<kind>-slot-<id>@<host>`. Sending is best effort and not awaited: failures are logged and never block saving the slot. Disabling a slot sends a `METHOD:CANCEL` for the same UID and enabling it sends the invite again; `SEQUENCE` is the time in seconds so the latest message wins. Slots that have ended are skipped. The button on each slots page resends invites for every active, upcoming slot.
 
 ## Views (PureScript)
 
@@ -114,7 +118,7 @@ Build and verify on dev (`scripts/dev-store.hs`, with migration 005 applied auto
   - A `birdhaus-admins` member sees the Admin link.
   - A non-member gets 404 at `/admin`, and a signed-out visitor is sent to sign in.
   - A cross-origin POST is rejected.
-  - After removing a member, access ends within 12 hours or at their next sign-in.
+  - After removing a member, access ends within 5 minutes.
 - **Admin pick-up management:** create a location and a slot, see it in checkout, disable it, and see it disappear.
 - **Pick-up purchase on dev:**
   - add → `/checkout` shows shipping disabled → choose a slot → `/checkout/pay` shows "Pick-up … free" with no address form → pay with `pm_card_visa`.

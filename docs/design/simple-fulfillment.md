@@ -60,7 +60,7 @@ such as limiting the wallet sheet and Address Element to Tennessee.
 
 ## Data
 
-Migration `011_simple_fulfillment.sql` adds `orders.comments`. Nothing is
+Migration `012_simple_fulfillment.sql` adds `orders.comments`. Nothing is
 dropped: the slot, location and `delivery_settings` tables and the older orders'
 `pickup_slot_id`, `pickup_label`, `delivery_slot_id`, `delivery_label` and
 `address_check` columns stay, because a rollout runs old and new instances side

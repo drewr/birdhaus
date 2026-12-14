@@ -1,14 +1,15 @@
 import { readFileSync } from "node:fs";
 import { ADMIN_GROUP } from "./auth.js";
 
-// What the listing and detail pages show about each product. Price lives in
-// price.js and stock in the inventory table, so neither is repeated here.
+// What the listing and detail pages show about each product. Prices come from
+// price.js and stock from the inventory table, so neither is repeated here.
 // visibility is "public" (everyone, signed in or not) or { groups }: only
 // accounts in one of those Rauthy groups see, add or buy it. inventory products
 // sell only what /admin/inventory says is available, and none while the
 // database is down; the rest are unlimited. batched products' orders are
-// recorded under the current batch (others as "unbatched"); details shows the
-// Bluebird House's feature, spec and FAQ sections. photos are listed in display
+// recorded under the current batch (others as "unbatched"). Each product's
+// feature, spec, guarantee and FAQ sections, including their headings, are text
+// admins edit on its page (server/copy.js). photos are listed in display
 // order, the first being the default; their files come from
 // scripts/product-photos.hs. A product without photos shows its image.
 export const products = [
@@ -25,8 +26,7 @@ export const products = [
     ],
     visibility: "public",
     inventory: true,
-    batched: true,
-    details: true
+    batched: true
   },
   // For testing checkout end to end with a real card at Stripe's minimum.
   {
@@ -38,8 +38,7 @@ export const products = [
     photos: [],
     visibility: { groups: [ADMIN_GROUP] },
     inventory: false,
-    batched: false,
-    details: false
+    batched: false
   }
 ];
 

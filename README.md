@@ -110,7 +110,7 @@ Setup and operations are in [`auth/README.md`](auth/README.md); the design and o
 
 ## Stripe
 
-Stripe test mode is enabled by supplying test keys. Before launch, add live keys in the deployment environment and configure Stripe's payment methods in the Dashboard. Checkout is two steps: `/checkout` chooses local Nashville delivery or pick-up (a required radio) and takes optional comments of up to 500 characters, and `/checkout/pay` takes payment; delivery collects an address there. There is no shipping yet. It charges $40 USD per house and collects an email; tax is not added yet.
+Stripe test mode is enabled by supplying test keys. Before launch, add live keys in the deployment environment and configure Stripe's payment methods in the Dashboard. Checkout is two steps: `/checkout` chooses local Nashville delivery ($10) or pick-up (free) with a required radio and takes optional comments of up to 500 characters (delivery collects an address on the pay page; there is no shipping) and `/checkout/pay` takes payment. It charges the price set at `/admin/inventory` (built in: $40 USD per house) and collects an email; tax is not added yet.
 
 Store admins (members of the Rauthy group `birdhaus-admins`) see an Admin link: `/admin` lists recent orders with how each is fulfilled (the delivery address for deliveries) and the buyer's comments. To grant access, create the group in Rauthy, add users to it, and add `groups` to the Allowed Scopes of each store client; members then sign out and back in. Orders are recorded from verified webhooks, not the browser return page (see Pre-orders).
 
@@ -129,3 +129,4 @@ Visitor analytics are self-hosted Umami at https://stats.birdhaus.store; see [`u
 - [Inventory](docs/design/inventory.md) (built): stock per product set in the admin portal, low-stock and sold-out behaviour, and restock emails.
 - [Rollouts without downtime](docs/design/rollouts.md) (built): draining on `SIGTERM`, the edge's passive health check, and what dev measurements showed.
 - [Accounts and sign-in with Google and email](docs/design/accounts.md) (built): a self-hosted Rauthy identity service in the `birdhaus` Network, wired into the store and Umami analytics.
+- [Replace Rauthy with Zitadel](docs/design/zitadel.md) (planned): import every account under its existing ID, and set Zitadel up from scripts instead of by hand.

@@ -13,13 +13,15 @@ module Server.Render
   , checkoutPage
   , confirmationPage
   , notifyFragment
+  , copyBlock
+  , copyEditor
   , module Server.Admin
   ) where
 
 import Prelude
 import Data.Array (null)
 import Html (Attr(..), Html, cls, el, elVoid, empty, raw, render, text, whenH)
-import Server.Admin (adminCopyPage, adminInventoryPage, adminOrdersPage)
+import Server.Admin (adminInventoryPage, adminOrdersPage, adminUsersPage)
 import Server.Layout (Chrome, cartLinkEl, layout, layoutWithHero)
 
 -- "Notify me when available" on a product that isn't selling. notifyState is
@@ -33,8 +35,7 @@ type NotifyFields r =
   | r
   )
 
--- welcome is admin-edited copy, already rendered and sanitized (server/copy.js).
-type HomeVM = { | Chrome ( welcome :: String ) }
+type HomeVM = { | Chrome ( welcome :: Block ) }
 
 -- The server builds every href, so next is encoded once, in JavaScript.
 type LoginVM =
@@ -42,6 +43,7 @@ type LoginVM =
       ( authEnabled :: Boolean
       , emailEnabled :: Boolean
       , next :: String
+      , lastLogin :: String
       , googleHref :: String
       , loginEmail :: String
       , loginError :: String
@@ -55,7 +57,8 @@ type LoginVM =
 type CodeVM = { | Chrome ( email :: String, signingUp :: Boolean, error :: String, notice :: String ) }
 
 -- One listing card; price and availability are formatted by the server.
--- srcset is empty when the image is an illustration rather than a photo.
+-- srcset is empty when the image is an illustration rather than a photo. summary
+-- is already-escaped text (the description with its markup dropped).
 type ProductCard =
   { href :: String, name :: String, summary :: String, image :: String, imageAlt :: String, srcset :: String, price :: String, availability :: String }
 
@@ -65,18 +68,40 @@ type Thumb = { href :: String, src :: String, srcset :: String, alt :: String, t
 
 type ProductsVM = { | Chrome ( products :: Array ProductCard ) }
 
+-- A section of page copy that admins edit in place (server/copy.js): html for
+-- a prose section, items for an itemized one, laid out by view. Both are
+-- rendered and sanitized by the server; item titles are plain text. editable
+-- adds the Edit button, which swaps in copyEditor with HTMX.
+type Block =
+  { key :: String
+  , label :: String
+  , view :: String -- "prose" | "features" | "specs" | "guarantees" | "faq"
+  , title :: String -- the section's "# " line, empty when it has none
+  , html :: String
+  , items :: Array Item
+  , editable :: Boolean
+  }
+
+type Item = { title :: String, html :: String }
+
+-- canSave is false when the text couldn't be loaded: only Cancel is offered.
+type CopyEditorVM = { key :: String, label :: String, itemized :: Boolean, body :: String, saved :: String, error :: String, canSave :: Boolean }
+
 type ProductVM =
   { | Chrome
       ( NotifyFields
           ( name :: String
-          , summary :: String
+          , description :: Block
           , image :: String -- the photo shown, or the illustration
           , imageAlt :: String
           , srcset :: String -- empty for an illustration
           , thumbs :: Array Thumb -- empty unless there are photos to choose between
           , open :: Boolean
           , reason :: String -- "open" | "sold-out" | "unavailable"
-          , details :: Boolean -- the Bluebird House's feature, spec and FAQ sections
+          , features :: Block
+          , specs :: Block
+          , guarantees :: Block
+          , faq :: Block
           , inCart :: Int -- this product's quantity in the cart
           , remaining :: Int -- how many are left when that's few, else -1
           , priceEach :: String
@@ -105,7 +130,8 @@ type CartVM =
 -- keeps the comments (at most maxComments characters) across a rejected submit.
 type DeliveryVM =
   { | Chrome
-      ( quantity :: Int
+      ( intro :: Block
+      , quantity :: Int
       , productName :: String
       , total :: String
       , error :: String
@@ -116,7 +142,8 @@ type DeliveryVM =
       )
   }
 
--- subtotalCents and feeCents only label the wallet sheet; the server sets the amount.
+-- subtotalCents and feeCents label the wallet sheet and let the server catch a
+-- price that changed since the page loaded; the server sets the amount.
 type CheckoutVM =
   { | Chrome
       ( quantity :: Int
@@ -154,14 +181,14 @@ type NotifyVM = { | NotifyFields () }
 
 -- ---------------------------------------------------------------- home
 
--- The copy is edited at /admin/site; the image is fixed.
+-- Admins edit the copy in place; the image is fixed.
 homePage :: HomeVM -> String
 homePage vm = layoutWithHero vm hero empty
   where
   hero =
     el "section" [ cls "hero", A "aria-label" "Welcome" ]
       [ el "div" [ cls "hero-inner" ]
-          [ el "div" [ cls "hero-copy prose" ] [ raw vm.welcome ]
+          [ block vm.welcome
           , el "figure" [ cls "hero-figure" ]
               [ elVoid "img" [ cls "hero-image", A "src" "/hero-birdhaus.jpg", A "width" "1400", A "height" "1180", A "alt" "A Birdhaus bluebird house held up in a backyard" ] ]
           ]
@@ -180,17 +207,23 @@ loginPage vm =
       , if vm.signedIn then signedInNote else if vm.authEnabled then panels else accountsOff
       ]
   where
+  logIn =
+    [ el "a" [ cls "secondary-button ui-button ui-button--outline ui-button--block", A "href" vm.googleHref ] [ text "Continue with Google" ]
+    , whenH vm.emailEnabled $
+        emailForm "/login/email" "login"
+          [ field "login-email" "email" "Email" "email" vm.loginEmail ]
+          vm.loginError
+          "Email me a code"
+    ]
+
   panels =
     el "div" [ cls "login-panels" ]
       [ el "div" [ cls "login-panel" ]
-          [ el "h2" [ cls "login-heading" ] [ text "Log in" ]
-          , el "a" [ cls "secondary-button ui-button ui-button--outline ui-button--block", A "href" vm.googleHref ] [ text "Continue with Google" ]
-          , whenH vm.emailEnabled $
-              emailForm "/login/email" "login"
-                [ field "login-email" "email" "Email" "email" vm.loginEmail ]
-                vm.loginError
-                "Email me a code"
-          ]
+          ( [ el "h2" [ cls "login-heading" ] [ text "Log in" ]
+            , el "p" [ cls "description" ] ([ text "Welcome back. Please log in with your existing account." ] <> lastUsed)
+            ]
+              <> logIn
+          )
       , el "p" [ cls "login-or", A "aria-hidden" "true" ] [ text "or" ]
       , el "div" [ cls "login-panel", A "id" "create" ]
           [ el "h2" [ cls "login-heading" ] [ text "Create your account" ]
@@ -205,6 +238,12 @@ loginPage vm =
                 "Email me a code"
           ]
       ]
+
+  -- Which option this browser used last time (server/auth.js lastLogin).
+  lastUsed = case vm.lastLogin of
+    "google" -> [ text " Last time you used ", el "strong" [] [ text "Google" ], text "." ]
+    "email" -> [ text " Last time you used ", el "strong" [] [ text "email" ], text "." ]
+    _ -> []
 
   emailForm action purpose fields error label =
     el "form" [ cls "login-email", A "method" "post", A "action" action ]
@@ -282,7 +321,7 @@ productsPage vm =
                   )
               ]
           , el "span" [ cls "product-card-name" ] [ text p.name ]
-          , el "span" [ cls "product-card-summary" ] [ text p.summary ]
+          , el "span" [ cls "product-card-summary" ] [ raw p.summary ]
           , el "span" [ cls "product-card-price" ] [ text p.price ]
           , el "span" [ cls "product-card-availability" ] [ text p.availability ]
           ]
@@ -299,11 +338,14 @@ productPage vm =
           , el "div" [ cls "product-details" ]
               [ el "h1" [ cls "page-title", A "id" "product-title" ] [ text vm.name ]
               , el "p" [ cls "price" ] [ text (vm.priceEach <> " each") ]
-              , el "p" [ cls "description" ] [ text vm.summary ]
+              , block vm.description
               , if vm.open then purchase vm else unavailable vm
               ]
           ]
-      , whenH vm.details (featureSection <> specSection <> trustStrip <> faqSection)
+      , block vm.features
+      , block vm.specs
+      , block vm.guarantees
+      , block vm.faq
       ]
 
 productMedia :: ProductVM -> Html
@@ -376,88 +418,129 @@ unavailable vm =
 toNotify :: ProductVM -> NotifyVM
 toNotify vm = { slug: vm.slug, notifyState: vm.notifyState, notifyEmail: vm.notifyEmail, loginHref: vm.loginHref }
 
-featureSection :: Html
-featureSection =
+featureSection :: Block -> Html
+featureSection b =
   el "section" [ cls "info", A "aria-label" "Features" ]
-    [ sectionTitle "Built for bluebirds"
-    , el "ul" [ cls "feature-list" ]
-        [ feature false "1½-inch entrance hole" "Sized to the North American Bluebird Society standard: the right fit for bluebirds, too small for starlings. No perch, which predators would use."
-        , feature true "Ventilation" "[Describe the vents that keep the box cool in summer.]"
-        , feature true "Drainage" "[Describe the floor drainage that keeps the nest dry.]"
-        , feature true "Easy cleanout" "[Describe the hinged or sliding panel for seasonal cleaning.]"
-        , feature true "Simple mounting" "[Describe how it mounts — pole, post or screws — and the recommended height.]"
-        , feature true "Built to last" "[Describe the wood and hardware — e.g. rot-resistant cedar, rust-resistant screws, no nails.]"
-        ]
+    [ sectionTitle b.title
+    , if null b.items then nothingYet else el "ul" [ cls "feature-list" ] (map feature b.items)
     ]
 
-feature :: Boolean -> String -> String -> Html
-feature pending title desc =
+feature :: Item -> Html
+feature item =
   el "li" [ cls "feature" ]
     [ el "span" [ cls "feature-check", A "aria-hidden" "true" ] [ text "✓" ]
     , el "div" []
-        [ el "p" [ cls "feature-title" ] [ text title ]
-        , el "p" [ cls (if pending then "feature-desc spec-todo" else "feature-desc") ] [ text desc ]
+        [ el "p" [ cls "feature-title" ] [ text item.title ]
+        , el "div" [ cls "feature-desc" ] [ raw item.html ]
         ]
     ]
 
-specSection :: Html
-specSection =
+specSection :: Block -> Html
+specSection b =
   el "section" [ cls "info", A "aria-label" "Specifications" ]
-    [ sectionTitle "Specifications"
-    , el "dl" [ cls "spec-list" ]
-        ( specRow true "Material" "[Wood species and grade — e.g. kiln-dried red cedar]"
-            <> specRow true "Dimensions" "[Height × width × depth]"
-            <> specRow true "Weight" "[Shipping weight]"
-            <> specRow false "Entrance hole" "1½ in, about 6 in above the floor"
-            <> specRow true "Base footprint" "[Interior floor, width × depth]"
-            <> specRow true "Hardware" "[e.g. rust-resistant screws, no nails]"
-            <> specRow true "Made in" "[Origin]"
-        )
+    [ sectionTitle b.title
+    , if null b.items then nothingYet else el "dl" [ cls "spec-list" ] (b.items >>= specRow)
     ]
 
-specRow :: Boolean -> String -> String -> Array Html
-specRow pending label value =
-  [ el "dt" [] [ text label ]
-  , el "dd" (if pending then [ cls "spec-todo" ] else []) [ text value ]
-  ]
+specRow :: Item -> Array Html
+specRow item = [ el "dt" [] [ text item.title ], el "dd" [] [ raw item.html ] ]
 
-trustStrip :: Html
-trustStrip =
+trustStrip :: Block -> Html
+trustStrip b =
   el "section" [ cls "trust-strip", A "aria-label" "What to expect" ]
-    [ trustItem true "Satisfaction guarantee" "[Your returns or guarantee policy.]"
-    , trustItem true "Pick-up and delivery" "[Where pick-up is, and the local delivery area and fee.]"
-    , trustItem false "Secure checkout" "Payments are processed by Stripe."
-    ]
+    (if null b.items then [ nothingYet ] else map trustItem b.items)
 
-trustItem :: Boolean -> String -> String -> Html
-trustItem pending title desc =
+trustItem :: Item -> Html
+trustItem item =
   el "div" [ cls "trust-item" ]
-    [ el "h3" [] [ text title ]
-    , el "p" (if pending then [ cls "spec-todo" ] else []) [ text desc ]
+    [ el "h3" [] [ text item.title ]
+    , el "div" [ cls "trust-desc" ] [ raw item.html ]
     ]
 
-faqSection :: Html
-faqSection =
+faqSection :: Block -> Html
+faqSection b =
   el "section" [ cls "info", A "aria-label" "Questions" ]
-    [ sectionTitle "Questions"
-    , el "div" [ cls "faq-list ui-disclosure-group" ]
-        [ faqItem "How do I mount it, and how high?" "[Your mounting guidance. Bluebird houses usually sit 5–6 feet up, in the open, away from heavy foot traffic.]"
-        , faqItem "How do I keep sparrows and predators out?" "[The 1½-inch hole already blocks starlings. Add any guidance on house sparrows, baffles or predator guards.]"
-        , faqItem "How do I clean it?" "[Your cleaning instructions, and how the box opens for it.]"
-        , faqItem "Does it come assembled?" "[Assembled or flat-pack, and what's in the box.]"
-        , faqItem "When can I get it?" "[How soon after ordering it's ready for pick-up or local delivery.]"
-        ]
+    [ sectionTitle b.title
+    , if null b.items then nothingYet else el "div" [ cls "faq-list ui-disclosure-group" ] (map faqItem b.items)
     ]
 
-faqItem :: String -> String -> Html
-faqItem question answer =
+faqItem :: Item -> Html
+faqItem item =
   el "details" [ cls "faq-item ui-disclosure" ]
-    [ el "summary" [] [ text question ]
-    , el "p" [ cls "faq-answer spec-todo" ] [ text answer ]
+    [ el "summary" [] [ text item.title ]
+    , el "div" [ cls "faq-answer" ] [ raw item.html ]
     ]
+
+-- Only admins see an empty section, so they can fill it in.
+nothingYet :: Html
+nothingYet = el "p" [ cls "description" ] [ text "Nothing here yet." ]
 
 sectionTitle :: String -> Html
 sectionTitle t = el "h2" [ cls "section-title" ] [ text t ]
+
+-- ---------------------------------------------------------------- page copy
+
+block :: Block -> Html
+block b
+  | b.html == "" && null b.items && not b.editable = empty
+  | otherwise =
+      el "div" [ cls "copy-block", A "id" (blockId b.key) ]
+        [ content
+        , whenH b.editable $
+            el "button"
+              [ cls "copy-edit ui-button ui-button--link", A "type" "button", A "aria-label" ("Edit " <> b.label)
+              , A "hx-get" ("/admin/copy/" <> b.key <> "/edit"), A "hx-target" ("#" <> blockId b.key), A "hx-swap" "outerHTML"
+              ]
+              [ text "Edit" ]
+        ]
+  where
+  content = case b.view of
+    "features" -> featureSection b
+    "specs" -> specSection b
+    "guarantees" -> trustStrip b
+    "faq" -> faqSection b
+    _ -> el "div" [ cls "prose" ] [ raw b.html ]
+
+blockId :: String -> String
+blockId key = "copy-" <> key
+
+-- The section again, after Save or Cancel.
+copyBlock :: Block -> String
+copyBlock = render <<< block
+
+-- Takes the section's place on the page until Save or Cancel swaps it back.
+copyEditor :: CopyEditorVM -> String
+copyEditor vm =
+  render $
+    el "form"
+      [ cls "copy-block copy-editor admin-form", A "id" (blockId vm.key)
+      , A "hx-post" ("/admin/copy/" <> vm.key), A "hx-target" "this", A "hx-swap" "outerHTML"
+      ]
+      [ whenH (vm.error /= "") (el "p" [ cls "waitlist-error ui-status ui-status--danger", A "role" "alert" ] [ text vm.error ])
+      , whenH vm.canSave $
+          el "div" []
+            [ el "label" [ A "for" textId ] [ text ("Edit " <> vm.label) ]
+            , el "p" [ cls "fine-print", A "id" hintId ]
+                [ text
+                    ( (if vm.itemized then "A first line \"# Title\" sets the section's heading; start each item with a line \"## Title\"; the text under it, up to the next, is what it says. " else "")
+                        <> "Write in Markdown or HTML; scripts and styles are removed. Save it empty to go back to the built-in text."
+                    )
+                ]
+            , el "textarea" [ A "id" textId, A "name" "body", A "rows" "14", A "maxlength" "20000", A "aria-describedby" hintId, B "autofocus" ] [ text vm.body ]
+            , whenH (vm.saved /= "") (el "p" [ cls "fine-print" ] [ text vm.saved ])
+            ]
+      , el "div" [ cls "copy-actions" ]
+          [ whenH vm.canSave (el "button" [ cls "ui-button", A "type" "submit" ] [ text "Save" ])
+          , el "button"
+              [ cls "ui-button ui-button--link", A "type" "button"
+              , A "hx-get" ("/admin/copy/" <> vm.key), A "hx-target" "closest form", A "hx-swap" "outerHTML"
+              ]
+              [ text "Cancel" ]
+          ]
+      ]
+  where
+  textId = "copy-text-" <> vm.key
+  hintId = "copy-hint-" <> vm.key
 
 -- ---------------------------------------------------------------- cart
 
@@ -530,7 +613,8 @@ deliveryPage :: DeliveryVM -> String
 deliveryPage vm =
   layout vm $
     el "section" [ cls "checkout", A "aria-labelledby" "delivery-title" ]
-      [ el "h2" [ A "id" "delivery-title" ] [ text "Delivery" ]
+      [ el "h1" [ cls "page-title", A "id" "delivery-title" ] [ text "How can we get your birdhouse to you?" ]
+      , block vm.intro
       , el "p" [ cls "checkout-total" ] [ text (show vm.quantity <> " × " <> vm.productName <> " · " <> vm.total) ]
       , el "form" [ cls "delivery-form", A "method" "post", A "action" "/checkout/delivery" ]
           [ whenH (vm.error /= "") (el "p" [ cls "waitlist-error ui-status ui-status--danger", A "role" "alert" ] [ text vm.error ])
@@ -558,7 +642,8 @@ deliveryPage vm =
 
 -- Step 2: pay. Wallet buttons (Express Checkout) sit above the card form. For
 -- delivery the wallet supplies the address, or the card path's Address Element
--- does; pick-up needs none. The data attributes only label the wallet sheet.
+-- does; pick-up needs none. The data attributes label the wallet sheet and
+-- tell the server the total shown.
 checkoutPage :: CheckoutVM -> String
 checkoutPage vm =
   layout vm $

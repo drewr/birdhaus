@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentBatch } from "./batch.js";
-import { unitPrice, formatUsd, formatTotal, DELIVERY_FEE_CENTS } from "./price.js";
+import * as price from "./price.js";
+import { unitPrice, formatUsd, DELIVERY_FEE_CENTS } from "./price.js";
 import { readCart, writeCart, clearCart, MAX_COMMENTS } from "./cart.js";
 import { formatOrder } from "./order-format.js";
 import { photoView, products, productName, visibleProduct, visibleTo } from "./products.js";
@@ -16,6 +17,7 @@ import * as db from "./db.js";
 import * as orders from "./orders.js";
 import * as copy from "./copy.js";
 import * as inventory from "./inventory.js";
+import * as users from "./users.js";
 import * as mail from "./mail.js";
 
 const app = express();
@@ -76,6 +78,8 @@ function localCommit() {
 }
 
 // The shared header/head/analytics fields every full page needs.
+const isAdmin = (request) => Boolean(auth.accountOf(request)?.admin);
+
 function chrome(request, reason = "open") {
   const account = auth.accountOf(request);
   const { css, js } = assets();
@@ -85,7 +89,7 @@ function chrome(request, reason = "open") {
     accountId: account?.sub ?? "",
     accountLabel: account ? account.name || account.email : "",
     signedIn: Boolean(account),
-    isAdmin: Boolean(account?.admin),
+    isAdmin: isAdmin(request),
     cartQty: cartLine(request).qty,
     reason,
     version: appVersion,
@@ -239,6 +243,12 @@ app.post("/api/create-payment-intent", requireAccount, async (request, response)
   // Pick-up or local delivery. The fee is the server's, never the browser's.
   const choice = cartChoice(request);
   if (!choice) return response.status(409).json({ error: "Choose delivery or pick-up first." });
+  // The browser says only what the page showed, so a price or fee changed
+  // since then is caught before charging; the amount is still the server's.
+  const amount = quantity * (await unitPrice(product)) + choice.feeCents;
+  if (request.body?.expectedCents !== undefined && request.body.expectedCents !== amount) {
+    return response.status(409).json({ error: `The total is now ${formatUsd(amount)}. Reload the page to see the new price.` });
+  }
 
   const account = auth.accountOf(request);
   // Unbatched orders are recorded as "unbatched".
@@ -254,7 +264,7 @@ app.post("/api/create-payment-intent", requireAccount, async (request, response)
   try {
     const stripe = new Stripe(secretKey);
     const intent = await stripe.paymentIntents.create({
-      amount: quantity * unitPrice(product) + choice.feeCents,
+      amount,
       currency: "usd",
       automatic_payment_methods: { enabled: true },
       description: `Birdhaus ${product.name} × ${quantity}, ${METHOD_NAMES[choice.method].toLowerCase()}`,
@@ -397,8 +407,8 @@ app.use(express.static(dist, {
 }));
 
 app.get("/", async (request, response) => {
-  const text = await copy.html(["home-welcome"]);
-  response.set("Cache-Control", "no-cache").type("html").send(views.homePage({ ...chrome(request), welcome: text["home-welcome"] }));
+  const blocks = await copy.blocks(["home-welcome"], isAdmin(request));
+  response.set("Cache-Control", "no-cache").type("html").send(views.homePage({ ...chrome(request), welcome: blocks["home-welcome"] }));
 });
 
 // The store's own sign-in (docs/design/login-page.md): log in or create an
@@ -412,6 +422,7 @@ function loginView(request, extra = {}) {
     authEnabled: auth.isConfigured(),
     emailEnabled: emailLogin.isAvailable(),
     googleHref: auth.loginUrl(next, { provider: "google" }),
+    lastLogin: auth.lastLogin(request),
     loginEmail: "",
     loginError: "",
     signupName: "",
@@ -484,7 +495,7 @@ app.post("/login/code", async (request, response) => {
   if (checked.result === "wrong") return again("That code isn't right. Check the email and try again.");
   if (checked.result !== "ok") return again("That code has expired or had too many tries. Send a new one below.");
   emailLogin.clearPending(response);
-  await auth.startSession(response, checked.account);
+  await auth.startSession(response, { ...checked.account, method: "email" });
   response.redirect(303, auth.landing(pending.next));
 });
 
@@ -516,7 +527,7 @@ function availabilityLine(status) {
 app.get("/products", async (request, response) => {
   const account = auth.accountOf(request);
   const visible = products.filter((product) => visibleTo(product, account));
-  const statuses = await Promise.all(visible.map(availability));
+  const [statuses, prices, summaries] = await Promise.all([Promise.all(visible.map(availability)), Promise.all(visible.map(unitPrice)), copy.summaries(visible)]);
   const vm = {
     ...chrome(request),
     products: visible.map((product, i) => {
@@ -524,11 +535,11 @@ app.get("/products", async (request, response) => {
       return {
         href: `/products/${product.slug}`,
         name: product.name,
-        summary: product.summary,
+        summary: summaries[i],
         image: photo ? photo.src : product.image,
         imageAlt: photo ? photo.alt : product.imageAlt,
         srcset: photo ? photo.srcset : "",
-        price: formatUsd(unitPrice(product)),
+        price: formatUsd(prices[i]),
         availability: availabilityLine(statuses[i])
       };
     })
@@ -546,11 +557,14 @@ app.get("/products/:slug", async (request, response) => {
   // ?photo= picks the photo shown, so the thumbnails work as plain links too.
   const photos = product.photos.map((photo) => photoView(product, photo));
   const shown = photos.find((photo) => photo.name === request.query.photo) ?? photos[0];
+  const [features, specs, guarantees, faq] = copy.productKeys(product);
+  const description = copy.descriptionKey(product);
+  const blocks = await copy.blocks([description, features, specs, guarantees, faq], isAdmin(request));
   const vm = {
     ...chrome(request, status.reason),
     slug: product.slug,
     name: product.name,
-    summary: product.summary,
+    description: blocks[description],
     image: shown ? shown.src : product.image,
     imageAlt: shown ? shown.alt : product.imageAlt,
     srcset: shown ? shown.srcset : "",
@@ -559,11 +573,14 @@ app.get("/products/:slug", async (request, response) => {
       : [],
     open: status.open,
     reason: status.reason,
-    details: product.details,
+    features: blocks[features],
+    specs: blocks[specs],
+    guarantees: blocks[guarantees],
+    faq: blocks[faq],
     inCart,
     // Said beside the quantity only when few are left.
     remaining: status.remaining !== null && status.remaining <= inventory.LOW ? status.remaining : -1,
-    priceEach: formatUsd(unitPrice(product)),
+    priceEach: formatUsd(await unitPrice(product)),
     // What can still be added on top of the cart; 0 means the cart has it all.
     maxQuantity: status.remaining === null ? 99 : Math.max(Math.min(status.remaining, 99) - inCart, 0),
     notifyState: status.open ? "" : (await inventory.hasRequested(product.slug, account)) ? "requested" : "ready",
@@ -579,13 +596,14 @@ const adjustedNotice = (qty) => `Only ${qty} available, so we changed your quant
 // The cart page and its HTMX fragment. qty 0 renders the "sold out and removed"
 // state; checkout is offered only when the stock can be checked.
 async function cartView(request, product, qty, status, notice) {
+  const total = formatUsd(qty * (await unitPrice(product)));
   return {
     ...chrome(request),
     cartQty: qty,
     productName: product.name,
     productHref: `/products/${product.slug}`,
-    lineTotal: formatTotal(product, qty),
-    subtotal: formatTotal(product, qty),
+    lineTotal: total,
+    subtotal: total,
     maxQuantity: stepperLimit(status),
     notice: status.reason === "unavailable" ? "We can't check stock right now, so checkout is paused. Try again shortly." : notice,
     checkoutOk: status.open && qty > 0,
@@ -614,14 +632,16 @@ app.get("/cart", async (request, response) => {
 
 // Checkout step 1: local Nashville delivery (flat fee) or pick-up (free), and
 // optional comments (docs/design/simple-fulfillment.md). Shipping isn't offered.
-function deliveryPage(request, response, { error = "", method, comments } = {}) {
+async function deliveryPage(request, response, { error = "", method, comments } = {}) {
   const cart = readCart(request);
   const { product, qty } = cartLine(request);
+  const blocks = await copy.blocks(["checkout-delivery"], isAdmin(request));
   const vm = {
     ...chrome(request),
+    intro: blocks["checkout-delivery"],
     quantity: qty,
     productName: product.name,
-    total: formatTotal(product, qty),
+    total: formatUsd(qty * (await unitPrice(product))),
     error,
     method: method ?? cart.method,
     fee: formatUsd(DELIVERY_FEE_CENTS),
@@ -662,12 +682,12 @@ app.get("/checkout/pay", requireAccount, async (request, response) => {
   const choice = cartChoice(request);
   if (!choice) return response.redirect(303, "/checkout");
   const account = auth.accountOf(request);
-  const subtotalCents = qty * unitPrice(product);
+  const subtotalCents = qty * (await unitPrice(product));
   const vm = {
     ...chrome(request),
     quantity: qty,
     productName: product.name,
-    subtotal: formatTotal(product, qty),
+    subtotal: formatUsd(subtotalCents),
     total: formatUsd(subtotalCents + choice.feeCents),
     fulfillment: choice.method,
     choiceLabel: METHOD_NAMES[choice.method],
@@ -734,15 +754,38 @@ app.get("/admin", auth.requireAdmin, async (request, response) => {
   response.type("html").send(views.adminOrdersPage({ orders: [], ...vm }));
 });
 
+// Everyone signed up, and guests who ordered; ?waiting=<slug> narrows it to the
+// people still waiting on that product (the link on /admin/inventory).
+app.get("/admin/users", auth.requireAdmin, async (request, response) => {
+  const product = products.find((p) => p.slug === request.query.waiting) ?? null;
+  let partial = false;
+  const vm = await adminData(request, async () => {
+    const { people, accountsOk } = await users.list(product?.slug ?? null);
+    partial = !accountsOk;
+    return { users: people.map((u) => ({
+      email: u.email,
+      name: u.name,
+      since: orderDate.format(u.since),
+      orders: u.orders,
+      spent: formatUsd(u.spent),
+      lastOrder: u.last_order ? orderDate.format(u.last_order) : "—",
+      waiting: u.waiting.map(productName).join(", ")
+    })) };
+  });
+  const error = vm.error || (partial ? "The account list couldn't be loaded, so only people with orders or restock requests are shown." : "");
+  response.type("html").send(views.adminUsersPage({ users: [], ...vm, error, filter: product?.name ?? "" }));
+});
+
 // Runs an admin write, logging failures; every form redirects back regardless.
 // Why a write was refused. Only these codes travel in the redirect's ?error=,
 // so the page shows fixed text, never anything taken from the URL.
 const ADMIN_ERRORS = {
-  "copy-section": "That section doesn't exist.",
   "copy-length": `Page copy can be at most ${copy.MAX_LENGTH} characters.`,
   "inventory-product": "That product isn't tracked.",
   "inventory-value": "Enter a whole number of 0 or more.",
   "inventory-changed": "The count changed while you were editing, probably from an order. The page now shows the current number; check it and save again.",
+  "price-product": "That product doesn't exist.",
+  "price-value": `Enter a price from ${formatUsd(price.MIN_CENTS)} to ${formatUsd(price.MAX_CENTS)}, like 40 or 39.50.`,
   "notify-empty": "Raise the count above 0 before emailing the people waiting.",
   "mail-off": "Email isn't configured, so nobody was emailed.",
   "no-database": "The database is not configured.",
@@ -764,36 +807,58 @@ async function adminWrite(response, write, back) {
   response.redirect(303, code ? `${back}?error=${code}` : back);
 }
 
-// Page copy (docs/design/site-copy.md): one form per section, Markdown or HTML.
+// Page copy (docs/design/site-copy.md), edited in place: the Edit button swaps
+// a section for its editor, and Save or Cancel swaps the section back. These
+// return fragments for HTMX, so failures are shown in the editor with a 200.
 const savedAt = new Intl.DateTimeFormat("en-US", { timeZone: orders.ZONE, dateStyle: "medium", timeStyle: "short" });
 
-app.get("/admin/site", auth.requireAdmin, async (request, response) => {
-  const vm = await adminData(request, async () => ({
-    sections: (await copy.list()).map((s) => ({
-      key: s.key,
-      label: s.label,
-      page: s.page,
-      body: s.row?.body ?? s.fallback,
-      saved: s.row ? `Last saved ${savedAt.format(s.row.updated_at)}${s.row.updated_by ? ` by ${s.row.updated_by}` : ""}.` : "Showing the built-in text."
-    }))
-  }));
-  response.type("html").send(views.adminCopyPage({ sections: [], ...vm, error: adminNotice(request) || vm.error }));
+const copySection = (request, response, next) => (copy.section(request.params.key) ? next() : response.status(404).type("text").send("Not found"));
+
+// Without loaded text (canSave false) the editor offers only Cancel, so a
+// failed load can't be saved over what's there.
+function sendEditor(response, s, { body = "", saved = "", error = "", canSave = true }) {
+  response.type("html").send(views.copyEditor({ key: s.key, label: s.label, itemized: Boolean(s.itemized), body, saved, error, canSave }));
+}
+
+const savedLine = (saved) => (saved ? `Last saved ${savedAt.format(saved.at)}${saved.by ? ` by ${saved.by}` : ""}.` : "Showing the built-in text.");
+
+app.get("/admin/copy/:key", auth.requireAdmin, copySection, async (request, response) => {
+  const blocks = await copy.blocks([request.params.key], true);
+  response.type("html").send(views.copyBlock(blocks[request.params.key]));
 });
 
-app.post("/admin/site/:key", auth.requireAdmin, (request, response) => {
+app.get("/admin/copy/:key/edit", auth.requireAdmin, copySection, async (request, response) => {
+  const s = copy.section(request.params.key);
+  if (!db.isConfigured()) return sendEditor(response, s, { error: "The database is not configured.", canSave: false });
+  try {
+    const { body, saved } = await copy.source(s.key);
+    sendEditor(response, s, { body, saved: savedLine(saved) });
+  } catch (error) {
+    console.error("Could not load page copy for editing:", error.message);
+    sendEditor(response, s, { error: "The database is unavailable. Try again shortly.", canSave: false });
+  }
+});
+
+app.post("/admin/copy/:key", auth.requireAdmin, copySection, async (request, response) => {
+  const s = copy.section(request.params.key);
   const body = String(request.body?.body ?? "").replace(/\r\n/g, "\n");
-  return adminWrite(response, async () => {
-    if (!copy.section(request.params.key)) return "copy-section";
-    if (body.length > copy.MAX_LENGTH) return "copy-length";
-    await copy.save(request.params.key, body, auth.accountOf(request).email || null);
-  }, "/admin/site");
+  const problem = db.isConfigured() ? copy.problem(s, body) : "The database is not configured.";
+  if (problem) return sendEditor(response, s, { body, error: problem });
+  try {
+    await copy.save(s.key, body, auth.accountOf(request).email || null);
+  } catch (error) {
+    console.error("Could not save page copy:", error.message);
+    return sendEditor(response, s, { body, error: "Couldn't save. Try again shortly." });
+  }
+  response.type("html").send(views.copyBlock(copy.savedBlock(s.key, body)));
 });
 
 // Inventory (docs/design/inventory.md): one form per tracked product. The
 // hidden expected field is the count the admin saw, so a save never overwrites
 // an order that landed meanwhile.
 const changeReason = (change) =>
-  change.reason === "order" ? `Order ${String(change.order_id ?? "").slice(-8).toUpperCase()}`
+  change.kind === "price" ? `Price set by ${change.actor ?? "an admin"}`
+    : change.reason === "order" ? `Order ${String(change.order_id ?? "").slice(-8).toUpperCase()}`
     : change.reason === "seed" ? "Starting count, from the batch cap"
     : `Set by ${change.actor ?? "an admin"}`;
 
@@ -806,7 +871,11 @@ app.get("/admin/inventory", auth.requireAdmin, async (request, response) => {
       available: row.available ?? 0,
       sold: row.sold,
       waiting: row.waiting,
-      changes: row.changes.map((c) => ({ at: savedAt.format(c.at), from: c.before === null ? "—" : String(c.before), to: String(c.after), reason: changeReason(c) }))
+      price: (row.cents / 100).toFixed(2),
+      changes: row.changes.map((c) => {
+        const shown = (n) => (n === null ? "—" : c.kind === "price" ? formatUsd(n) : String(n));
+        return { at: savedAt.format(c.at), from: shown(c.before), to: shown(c.after), reason: changeReason(c) };
+      })
     }))
   }));
   const sent = Number.parseInt(request.query.sent, 10);
@@ -828,6 +897,19 @@ app.post("/admin/inventory/:slug", auth.requireAdmin, (request, response) => {
     if (!/^\d{1,6}$/.test(value) || !/^-?\d{1,6}$/.test(expected)) return "inventory-value";
     const saved = await inventory.set(product.slug, Number(value), Number(expected), auth.accountOf(request).email || null);
     if (!saved) return "inventory-changed";
+  }, "/admin/inventory");
+});
+
+// Any product's price, tracked or not. Dollars with at most two decimals.
+app.post("/admin/inventory/:slug/price", auth.requireAdmin, (request, response) => {
+  const value = String(request.body?.price ?? "").trim().replace(/^\$/, "");
+  return adminWrite(response, async () => {
+    const product = products.find((p) => p.slug === request.params.slug);
+    if (!product) return "price-product";
+    if (!/^\d{1,4}(\.\d{1,2})?$/.test(value)) return "price-value";
+    const cents = Math.round(Number(value) * 100);
+    if (cents < price.MIN_CENTS || cents > price.MAX_CENTS) return "price-value";
+    await price.set(product, cents, auth.accountOf(request).email || null);
   }, "/admin/inventory");
 });
 
