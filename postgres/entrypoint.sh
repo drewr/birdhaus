@@ -186,7 +186,9 @@ stop() {
 }
 trap stop TERM INT
 
-as_pg postgres -D "$PGDATA" &
+# Not through as_pg: a backgrounded function runs in a subshell that ignores
+# SIGINT, so stop() would signal that instead of Postgres.
+gosu postgres postgres -D "$PGDATA" &
 PG_PID=$!
 ( wait_ready && reconcile ) &
 backup_loop &
