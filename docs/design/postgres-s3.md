@@ -139,7 +139,7 @@ Run under colima with temporary admin credentials and a throwaway prefix in the 
 - **Restore after a hard kill:** 100 rows written and archived by `archive_timeout`, then 100 more, then `kill -KILL`. The restore had the first 100 and lost the second 100, which is the expected loss window. It came up on timeline 2 and took a fresh base backup.
 - **Isolation:** the `umami` role is refused (`no CONNECT privilege`) on the `birdhaus` database, and the `postgres` superuser is rejected over TCP.
 - **Safety:** if `wal-g backup-list` fails, the entrypoint exits instead of running `initdb`, so a transient S3 error cannot fork the cluster's history.
-- The WAL-G v3.0.9 download is checksum-verified for amd64 and arm64. Only arm64 was run (colima); amd64 is what Datum will run and has not been exercised.
+- The WAL-G download is checksum-verified for amd64 and arm64. Only arm64 was run (colima); amd64 is what Datum will run and has not been exercised.
 
 ## Deployment results (2026-10-27)
 
