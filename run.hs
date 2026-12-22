@@ -2,10 +2,10 @@
 #! nix-shell -i runghc -p "haskellPackages.ghcWithPackages (pkgs: [ pkgs.turtle pkgs.base64-bytestring pkgs.aeson ])"
 #! nix-shell -p nodejs_22 gh git curl
 
--- Build the storefront, push it to GHCR as a Compute image, and deploy it to
+-- Build the storefront, push it to GHCR as a container image, and deploy it to
 -- Datum Compute behind https://birdhaus.store.
 --
--- Prerequisites: datumctl is on PATH (it is not in nixpkgs); gh is logged in
+-- Prerequisites: datumctl (not in nixpkgs) and docker are on PATH; gh is logged in
 -- with write:packages; the project has a
 -- Secret with STRIPE_SECRET_KEY and STRIPE_PUBLISHABLE_KEY (--stripe-secret),
 -- the database and webhook Secret from scripts/store-db-secret.hs
@@ -22,7 +22,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 import Control.Concurrent (threadDelay)
-import qualified Control.Foldl as Fold
 import Control.Monad (filterM)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
@@ -101,6 +100,8 @@ main = do
   let datumctl = "datumctl"
   onPath <- findExecutable "datumctl"
   when (isNothing onPath) $ die "datumctl not found on PATH"
+  haveDocker <- findExecutable "docker"
+  when (isNothing haveDocker) $ die "docker not found on PATH"
   let dc args = procs datumctl (args <> ["--project", project o]) empty
       dcQuiet args = do
         (code, _, _) <- procStrictWithErr datumctl (args <> ["--project", project o]) empty
@@ -148,21 +149,28 @@ main = do
   ghUser <- T.toLower . T.strip <$> case registryUser o of
     Just user -> pure user
     Nothing -> snd <$> procStrict "gh" ["api", "user", "--jq", ".login"] empty
-  let image = "ghcr.io/" <> ghUser <> "/" <> imageName o <> ":" <> ver
+  let repository = "ghcr.io/" <> ghUser <> "/" <> imageName o
+      image = repository <> ":" <> ver
 
+  -- A general-purpose workload runs an ordinary container image; `datumctl
+  -- compute build` would produce a unikernel one, which it can't pull.
+  printf ("Building and pushing " % s % "...\n") image
+  procs "docker" ["build", "--platform", "linux/amd64", "-t", image, "."] empty
   tmp <- getTemporaryDirectory
-  digestRef <- with (mktempdir tmp "birdhaus") $ \dir -> do
+  with (mktempdir tmp "birdhaus") $ \dir -> do
     ghToken <- T.strip . snd <$> procStrict "gh" ["auth", "token", "--hostname", "github.com"] empty
     writeDockerConfig dir ghUser ghToken
+    -- The throwaway config hides the active Docker context, so pin its engine.
+    (_, engine) <- procStrict "docker" ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"] empty
+    export "DOCKER_HOST" (T.strip engine)
+    unset "DOCKER_CONTEXT"
     export "DOCKER_CONFIG" (T.pack dir)
-    printf ("Building and pushing " % s % "...\n") image
-    -- By default datumctl uses the container engine's BuildKit (honoring
-    -- DOCKER_HOST/DOCKER_CONTEXT); BUILDKIT_HOST overrides it.
-    out <- fold (streamLines (inprocWithErr datumctl
-      [ "compute", "build", "--project", project o
-      , "--push", "--output", image, "." ] empty)) Fold.list
+    procs "docker" ["push", image] empty
     unset "DOCKER_CONFIG"
-    maybe (die "Could not find the pushed digest in the build output") pure (pushedDigest out)
+  (_, digests) <- procStrict "docker"
+    ["image", "inspect", "--format", "{{join .RepoDigests \"\\n\"}}", image] empty
+  digestRef <- maybe (die "Could not read the pushed digest") pure $
+    listToMaybe [d | d <- T.lines digests, (repository <> "@sha256:") `T.isPrefixOf` d]
 
   with (mktempdir tmp "birdhaus") $ \dir -> do
     let workloadFile = dir </> "workload.yaml"
@@ -236,29 +244,11 @@ awaitRollout host want = go (600 :: Int) (0 :: Int) ""
           sleep 1
           go (tries - 1) (if done then streak + 1 else 0) now
 
--- A throwaway Docker config so datumctl can push to GHCR with the gh token.
+-- A throwaway Docker config that pushes to GHCR with the gh token.
 writeDockerConfig :: FilePath -> Text -> Text -> IO ()
 writeDockerConfig dir user token = do
   let auth = T.decodeUtf8 (Base64.encode (T.encodeUtf8 (user <> ":" <> token)))
   T.writeFile (dir </> "config.json") ("{\"auths\":{\"ghcr.io\":{\"auth\":\"" <> auth <> "\"}}}\n")
-
-streamLines :: Shell (Either Line Line) -> Shell Text
-streamLines lines' = do
-  l <- lines'
-  let t = either lineToText lineToText l
-  liftIO (T.putStrLn t)
-  pure t
-
--- "Pushed ghcr.io/x/y:tag (ghcr.io/x/y@sha256:...)" -> "ghcr.io/x/y@sha256:..."
-pushedDigest :: [Text] -> Maybe Text
-pushedDigest out =
-  listToMaybe
-    [ T.takeWhile (/= ')') (T.drop 1 rest)
-    | l <- reverse out
-    , "Pushed " `T.isPrefixOf` l
-    , let rest = snd (T.breakOn "(" l)
-    , not (T.null rest)
-    ]
 
 workloadManifest :: Opts -> Bool -> [Text] -> Text -> Text -> Text -> Text
 workloadManifest o auth extraSecrets ver commit image =
@@ -285,7 +275,7 @@ workloadManifest o auth extraSecrets ver commit image =
     , "          name: " <> network o
     , "        reclaimPolicy: Delete"
     , "      runtime:"
-    , "        class: unikernel"
+    , "        class: general-purpose"
     -- The server drains for 10s after SIGTERM, then finishes in-flight
     -- requests (server/index.js); this is the most it waits before a kill.
     , "        terminationGracePeriodSeconds: 30"
@@ -320,9 +310,12 @@ workloadManifest o auth extraSecrets ver commit image =
          , "              port: 8080"
          , "              protocol: TCP"
          , "            securityContext:"
+         , "              allowPrivilegeEscalation: false"
          , "              capabilities:"
          , "                drop:"
          , "                - ALL"
+         , "              seccompProfile:"
+         , "                type: RuntimeDefault"
          ]
 
 -- `compute deploy --http-port` cannot be combined with -f, so declare the
@@ -372,16 +365,15 @@ serviceManifest o =
     , "    - path:"
     , "        type: PathPrefix"
     , "        value: /"
-    -- A parked unikernel restores on the next request; give that, and a slow
-    -- backend call, 10s instead of failing at the edge.
+    -- Give a slow backend call 10s instead of failing at the edge.
     , "    timeouts:"
     , "      request: 1h"
     , "      backendRequest: 10s"
     ]
 
 -- The route already carries Datum's own policy (health check and balancing)
--- and takes only one BackendTrafficPolicy, so this targets the Gateway. Envoy's
--- connect timeout covers waking a parked instance before it answers.
+-- and takes only one BackendTrafficPolicy, so this targets the Gateway. The
+-- connect timeout covers an instance that is still starting.
 policyManifest :: Opts -> Text
 policyManifest o =
   T.unlines

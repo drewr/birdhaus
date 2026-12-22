@@ -33,7 +33,7 @@ After payment Stripe redirects to `/order?payment_intent=…&payment_intent_clie
 
 ## Deploy to Datum Cloud
 
-`run.hs` builds the image, pushes it to GHCR, and deploys it as a unikernel workload behind a domain. It is a self-contained Haskell script (turtle, run through `nix-shell`), so the only prerequisites are Nix, `datumctl` on your `PATH`, a logged-in `datumctl` session and an authenticated `gh`.
+`run.hs` builds the image, pushes it to GHCR, and deploys it as a general-purpose workload behind a domain. It is a self-contained Haskell script (turtle, run through `nix-shell`), so the only prerequisites are Nix, `datumctl` and `docker` on your `PATH`, a logged-in `datumctl` session and an authenticated `gh`.
 
 ```
 ./run.hs --project <project> --pull-secret <secret>
@@ -51,7 +51,7 @@ A deploy finishes only when the domain serves the new version with its migration
 
 - Every push to `main` deploys `dev.birdhaus.store` as `vX.Y.Z-dev.N`.
 - Publishing a GitHub release deploys its tag to `birdhaus.store`. The tag must be `vX.Y.Z` and on `main`; prereleases are not deployed. For example, `gh release create v1.0.0 --target main --generate-notes`.
-- To roll back, re-run the deploy workflow of an earlier release.
+- To roll back, re-run the deploy workflow of an earlier release. Releases before v1.0.1 deploy a unikernel, which Datum refuses over the general-purpose workload.
 
 One-time setup:
 
@@ -67,7 +67,7 @@ The workflow pins `datumctl` by release and checksum and the `compute` plugin by
 - Orders are recorded under the batch `--batch` (default `xmas-2026`). Stock is the inventory, set at `/admin/inventory`.
 - `--alert-email` is where low-stock alerts go; without it they're only logged.
 - Other options (`--location`, `--workload`, `--image-name`, `--domain`, `--version`, `--session`) have defaults; run `./run.hs --help`.
-- Image builds use `datumctl compute build`, which uses the container engine's BuildKit (Docker, OrbStack, Colima, …) and honors `DOCKER_HOST`/`DOCKER_CONTEXT`; set `BUILDKIT_HOST` to use a different BuildKit.
+- Image builds use `docker build` with the active Docker context (Docker, OrbStack, Colima, …). `datumctl compute build` makes unikernel images, which a general-purpose workload can't pull.
 - Every run with a new version replaces the running instances one at a time.
 
 Production caching: hashed files under `/assets` are immutable for a year; `index.html` is served from memory with a content-hash ETag and `no-cache`. Reproducible image builds pin file mtimes, so Express's default size+mtime ETags cannot tell builds apart.

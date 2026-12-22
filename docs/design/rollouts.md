@@ -106,6 +106,23 @@ where both sides drain.
   secret was replaced they were still `ImageUnavailable`, with no new events.
   A redeploy brought dev back.
 
+## Replacing a workload (2026-12-22)
+
+A workload's runtime class is immutable, so moving the store from unikernel to
+general-purpose meant recreating it. Traffic can move without dropping requests:
+
+1. Create a temporary workload and wait until its instances are Available.
+2. Point the NetworkService's `workload-name` selector at it.
+3. Delete the old workload, create the new one under the old name, move the
+   selector back, and delete the temporary one.
+
+Dev did this with no failed requests. In production, deleting the old workload
+also deleted the `birdhaus-store` HTTPProxy and NetworkService. Recreating them
+from `run.hs`'s manifest brought the site back after 95 seconds, most of it
+waiting for the edge to program the new proxy. We didn't look at the old
+objects' owner references first, so why they were tied to the workload is not
+known; check those before deleting a workload that serves a domain.
+
 ## Open questions for Datum
 
 - When does Datum count a unikernel instance as ready, and could the Workload
