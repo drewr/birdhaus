@@ -26,7 +26,7 @@ Non-goals: high availability or automatic failover (restore takes minutes), read
 ## Architecture
 
 ```
- birdhaus-store (unikernel) ─┐                          S3 (same region)
+ birdhaus-store             ─┐                          S3 (same region)
  umami                   ────┼── IPv6 :5432 ──► birdhaus-db ──► wal-push     (WAL, at least every 60 s)
  other projects          ────┘   (retained     (general-purpose,  backup-push  (daily base backup)
                                   address)       Postgres + WAL-G) ◄── backup-fetch + wal-fetch (restore on boot)
@@ -41,7 +41,7 @@ Non-goals: high availability or automatic failover (restore takes minutes), read
 1. If `PGDATA` is empty and S3 holds a backup: `wal-g backup-fetch LATEST`, create `recovery.signal`, and set `restore_command='wal-g wal-fetch %f %p'` and `recovery_target_timeline=latest`.
 2. If `PGDATA` is empty and S3 has no backup: `initdb`, then create each database and role listed in the configuration.
 3. Write configuration overrides: `archive_mode=on`, `archive_command='wal-g wal-push %p'`, `archive_timeout=60`, `wal_level=replica`, `listen_addresses='*'`, `password_encryption=scram-sha-256`. `pg_hba.conf` accepts only scram-sha-256 on the private network, and the `postgres` superuser is reachable only over the local socket (it has no password). Each boot reconciles databases, roles and passwords, so adding a database or rotating a password is a secret change plus a restart.
-4. Run Postgres under tini. A background loop runs `wal-g backup-push` daily (and once shortly after first start) and `wal-g delete retain FULL 7 --confirm`.
+4. Run Postgres under tini. A background loop runs `wal-g backup-push` daily (and once shortly after first start) and `wal-g delete before FIND_FULL` for anything older than 60 days.
 5. On SIGTERM: `pg_switch_wal()`, wait for the archive to drain, then a fast shutdown.
 
 ### Workload
@@ -180,7 +180,7 @@ The backup bucket and the watcher moved from the sandbox account to the owner's 
 - **A hard kill can lose a just-recorded order.** The last ~60 seconds of writes may not have reached S3, and Stripe will not redeliver an event it already got a 200 for (see "Durability and the loss window").
 
 - **Local disk size** caps the database and the real limit is still unknown (the spike could not tell). Find it before storing anything large; beyond it, use a larger instance type or keep cold data elsewhere.
-- **Replacement downtime:** a restore takes minutes, and consumers see connection errors meanwhile. Clients need retries, and the unikernel app must not crash-loop on a missing database.
+- **Replacement downtime:** a restore takes minutes, and consumers see connection errors meanwhile. Clients need retries, and the store must not crash-loop on a missing database.
 - **Not highly available**, by choice.
 - **A static key in a secret** is the only credential path available. Limit its policy to one prefix and document rotation.
 - **Moving accounts:** done in place on 2026-10-29 with `ops/aws-account.hs` (`copy-data`, then `switch`); see [`aws-account.md`](aws-account.md).

@@ -11,7 +11,7 @@
 #   SECRETS_DIR    default /secrets/db
 #   AWS_ENDPOINT   default the S3 dual-stack endpoint for AWS_REGION
 #   BACKUP_INTERVAL_HOURS  default 24
-#   BACKUP_RETAIN          full backups to keep, default 7
+#   BACKUP_RETAIN_DAYS     how far back a restore can go, default 60
 #   WATCH_URL, WATCH_CHECK, WATCH_TOKEN  optional: report health to
 #                  birdhaus-watch every 5 minutes (ops/watch/README.md)
 set -euo pipefail
@@ -21,7 +21,7 @@ export PGDATA="${PGDATA:-/var/lib/postgresql/data}"
 SECRETS_DIR="${SECRETS_DIR:-/secrets/db}"
 DATABASES="${DATABASES:-}"
 BACKUP_INTERVAL_HOURS="${BACKUP_INTERVAL_HOURS:-24}"
-BACKUP_RETAIN="${BACKUP_RETAIN:-7}"
+BACKUP_RETAIN_DAYS="${BACKUP_RETAIN_DAYS:-60}"
 STATE_DIR=/var/lib/birdhaus
 # Native IPv6 to S3; path-style because the dual-stack endpoint has no
 # per-bucket hostnames for every bucket name.
@@ -109,7 +109,9 @@ backup_loop() {
       log "taking a base backup"
       if as_pg wal-g backup-push "$PGDATA"; then
         echo "$now" >"$STATE_DIR/last-backup"
-        as_pg wal-g delete retain FULL "$BACKUP_RETAIN" --confirm || log "wal-g delete failed"
+        # By age, not count: every restart adds a backup, so a count would
+        # shorten the window. FIND_FULL keeps the backup the cutoff falls in.
+        as_pg wal-g delete before FIND_FULL "$(date -u -d "$BACKUP_RETAIN_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)" --confirm || log "wal-g delete failed"
       else
         log "base backup failed; will retry"
       fi
