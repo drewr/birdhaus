@@ -90,6 +90,7 @@ The logo and theme live in the `auth` database (`client_logos`, and binary `them
 
 - Rauthy requires `HQL_SECRET_RAFT`, `HQL_SECRET_API` and `HQL_NODE_ID` even with `HIQLITE=false`; `auth/deploy.hs` generates the first two. Losing `ENC_KEYS` or the cluster secrets means encrypted client/provider secrets can no longer be read.
 - The listen port is `LISTEN_PORT_HTTP` (not `PORT_HTTP`), and `LISTEN_ADDRESS=::` is required on the IPv6-only Network. `RP_ORIGIN` must include `:443`; Rauthy rejects it otherwise.
+- `ML_LT_PWD_FIRST=100y` is set on the workload, not in the Secret. Rauthy deletes any account with no password, passkey or provider once its first-password link expires (3 days by default), which is every email customer.
 - SES on port 587 needs `SMTP_TLS_MODE=starttls`. The default mode is an insecure local relay on port 1025.
 
 ## Operate

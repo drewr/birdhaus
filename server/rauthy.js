@@ -65,7 +65,9 @@ export async function findByEmail(email) {
   return user && account(user);
 }
 
-// Creating a user this way sends no email; the store already proved the address.
+// Rauthy also emails a set-a-password link, which these customers never need. It
+// deletes accounts whose link expires unused, hence ML_LT_PWD_FIRST in
+// auth/deploy.hs.
 export async function create(email, name) {
   return account(await call("POST", "/users", { email, given_name: name, language: "en", roles: [] }));
 }

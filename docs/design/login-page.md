@@ -21,8 +21,9 @@ That replaces the old rule that guest checkout must always work.
   Rauthy is used only through its admin API, with an API key:
   - `GET /auth/v1/users/email/{email}`: does the account exist (and its id,
     name, groups, `email_verified`);
-  - `POST /auth/v1/users`: create the account on sign-up (no email is sent by
-    this path, checked in `create_from_new`);
+  - `POST /auth/v1/users`: create the account on sign-up. Rauthy also emails a
+    set-a-password link and deletes the account if that link expires unused
+    (3 days by default), so `auth/deploy.hs` sets `ML_LT_PWD_FIRST=100y`;
   - `PATCH /auth/v1/users/{id}` with `{"put":[{"key":"email_verified","value":true}]}`
     once the code proves the address.
 

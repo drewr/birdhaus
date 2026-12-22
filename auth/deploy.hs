@@ -224,6 +224,13 @@ workloadManifest o =
     , "          containers:"
     , "          - name: rauthy"
     , "            image: " <> rauthyImage
+    -- Rauthy deletes an account with no password, passkey or provider once its
+    -- first-password link expires unused (3 days by default). Email customers
+    -- sign in with the store's codes and never use that link. Set here rather
+    -- than in the Secret, which a re-run doesn't update.
+    , "            env:"
+    , "            - name: ML_LT_PWD_FIRST"
+    , "              value: 100y"
     , "            envFrom:"
     , "            - secretRef:"
     , "                name: " <> workload o
